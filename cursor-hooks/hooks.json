@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "$HOME/.claude/hooks/protect-secrets.sh"
+      },
+      {
+        "command": "$HOME/.claude/hooks/protect-laws.sh"
+      }
+    ]
+  }
+}

@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""prove-red-green: deterministic red->green test proof without losing working-tree state.
+
+Temporarily reverts changed production files to <base> while keeping test files at their
+current state, requires the test command to FAIL (red, non-vacuous), restores production
+files byte-for-byte, and requires the test command to PASS (green, exit 0).
+
+Usage:
+    prove-red-green [--base <git-ref>] [--prod-path <rel-path>...] [--test-path <rel-path>...] -- <cmd> [args...]
+
+Examples:
+    prove-red-green -- uv run --no-sync pytest tests/test_blocks.py -k test_budget -q
+    prove-red-green --base origin/main -- go test ./internal/config -run TestParse
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|specs?|__tests__)(/|$)"
+    r"|(_test\.(go|py|ts|tsx|js|rs)|test_[^/]+\.py|\.(test|spec)\.(ts|tsx|js|jsx|mjs)|Spec\.groovy)$"
+)
+_DOC_RE = re.compile(r"(^|/)(docs/|notes/|README\.md$|CHANGELOG\.md$|AGENTS\.md$|CLAUDE\.md$)|\.md$")
+# Exit codes indicating runner/usage/collection failure rather than an assertion failure:
+# pytest 4=usage, 5=no tests collected; shell 126=not executable, 127=command not found.
+_INVALID_RED_EXIT_CODES = {4, 5, 64, 126, 127}
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=check)
+
+
+def _resolve_base(repo: Path, explicit_base: str | None) -> str:
+    if explicit_base:
+        head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+        target = _git(repo, "rev-parse", explicit_base).stdout.decode().strip()
+        if head == target:
+            return target
+        return _git(repo, "merge-base", "HEAD", explicit_base).stdout.decode().strip()
+
+    for candidate in ("origin/main", "origin/master", "main", "master"):
+        p = _git(repo, "rev-parse", "--verify", candidate, check=False)
+        if p.returncode == 0:
+            mb = _git(repo, "merge-base", "HEAD", candidate).stdout.decode().strip()
+            head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+            # If on the base commit with uncommitted edits, compare against HEAD.
+            return mb if mb != head else head
+    return _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+
+def _changed_paths(repo: Path, base_sha: str) -> list[str]:
+    tracked = _git(repo, "diff", "--name-only", base_sha).stdout.decode().splitlines()
+    untracked = _git(repo, "ls-files", "--others", "--exclude-standard").stdout.decode().splitlines()
+    return sorted({p for p in tracked + untracked if p.strip()})
+
+
+def _blob_at(repo: Path, rev: str, rel_path: str) -> tuple[bool, int, bytes]:
+    ls = _git(repo, "ls-tree", rev, "--", rel_path, check=False).stdout.decode().strip()
+    if not ls:
+        return False, 0o644, b""
+    mode_str = ls.split()[0]
+    mode = 0o755 if mode_str.endswith("755") else 0o644
+    data = _git(repo, "cat-file", "blob", f"{rev}:{rel_path}").stdout
+    return True, mode, data
+
+
+def _parse_argv(argv: list[str]) -> tuple[str | None, set[str], set[str], list[str]]:
+    if "--" not in argv:
+        print("usage: prove-red-green [--base REF] [--prod-path P] [--test-path P] -- <test-cmd> [args...]", file=sys.stderr)
+        sys.exit(64)
+    sep = argv.index("--")
+    opts, cmd = argv[:sep], argv[sep + 1 :]
+    if not cmd:
+        print("prove-red-green: missing test command after --", file=sys.stderr)
+        sys.exit(64)
+    base: str | None = None
+    prod_overrides: set[str] = set()
+    test_overrides: set[str] = set()
+    i = 0
+    while i < len(opts):
+        a = opts[i]
+        if a == "--base" and i + 1 < len(opts):
+            base = opts[i + 1]
+            i += 2
+        elif a == "--prod-path" and i + 1 < len(opts):
+            prod_overrides.add(opts[i + 1])
+            i += 2
+        elif a == "--test-path" and i + 1 < len(opts):
+            test_overrides.add(opts[i + 1])
+            i += 2
+        else:
+            print(f"prove-red-green: unknown option: {a}", file=sys.stderr)
+            sys.exit(64)
+    return base, prod_overrides, test_overrides, cmd
+
+
+def main(argv: list[str]) -> int:
+    explicit_base, prod_overrides, test_overrides, cmd = _parse_argv(argv)
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0:
+        print("prove-red-green: current directory is not inside a git repository", file=sys.stderr)
+        return 64
+    repo = Path(top.stdout.strip()).resolve()
+    base_sha = _resolve_base(repo, explicit_base)
+    base_short = base_sha[:8]
+
+    all_changed = _changed_paths(repo, base_sha)
+    prod_paths: list[str] = []
+    for p in all_changed:
+        if p in test_overrides:
+            continue
+        if p in prod_overrides:
+            prod_paths.append(p)
+            continue
+        if _TEST_PATH_RE.search(p) or _DOC_RE.search(p):
+            continue
+        prod_paths.append(p)
+
+    if not prod_paths:
+        print(
+            f"prove-red-green: no changed production files found relative to {base_short}. "
+            "Pass --base <ref> or --prod-path <path> if needed.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Snapshot exact working-tree bytes + mode for every production path.
+    snapshots: dict[str, tuple[bool, int, bytes]] = {}
+    for rel in prod_paths:
+        target = repo / rel
+        if target.exists() or target.is_symlink():
+            st = target.lstat()
+            snapshots[rel] = (True, st.st_mode & 0o777, target.read_bytes())
+        else:
+            snapshots[rel] = (False, 0o644, b"")
+
+    restored = False
+
+    def restore() -> None:
+        nonlocal restored
+        if restored:
+            return
+        for rel, (existed, mode, data) in snapshots.items():
+            target = repo / rel
+            if existed:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                os.chmod(target, mode)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+        restored = True
+
+    try:
+        # Phase 1 (RED): put production paths back at base_sha while keeping test files at current state.
+        for rel in prod_paths:
+            target = repo / rel
+            existed_on_base, base_mode, base_data = _blob_at(repo, base_sha, rel)
+            if existed_on_base:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(base_data)
+                os.chmod(target, base_mode)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+
+        print(f"[prove-red-green] RED check against base {base_short} ({len(prod_paths)} prod file(s) reverted)...")
+        red = subprocess.run(cmd)
+        if red.returncode == 0:
+            restore()
+            print(
+                f"RED FAIL: test command passed (exit 0) on base {base_short} without your production change.\n"
+                "Remediation: this test is tautological or does not exercise the changed behavior. "
+                "Assert the exact observable behavior that was broken on base.",
+                file=sys.stderr,
+            )
+            return 1
+        if red.returncode in _INVALID_RED_EXIT_CODES:
+            restore()
+            print(
+                f"RED INVALID: test command exited {red.returncode} on base {base_short} "
+                "(collection/usage error, not an assertion failure).\n"
+                "Remediation: target an existing entrypoint on base or fix the test command invocation.",
+                file=sys.stderr,
+            )
+            return 2
+
+        # Phase 2 (GREEN): restore production files and run the exact same test command.
+        restore()
+        print(f"[prove-red-green] RED passed (failed on base with exit {red.returncode}). Running GREEN check...")
+        green = subprocess.run(cmd)
+        if green.returncode != 0:
+            print(
+                f"GREEN FAIL: test command failed (exit {green.returncode}) on current production code.",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(
+            f"PROVED RED->GREEN: failed on base {base_short} (exit {red.returncode}) "
+            f"and passed on current code (exit 0) across {len(prod_paths)} production file(s)."
+        )
+        return 0
+    finally:
+        restore()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

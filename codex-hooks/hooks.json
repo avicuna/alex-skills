@@ -8,6 +8,11 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/protect-laws.sh",
             "statusMessage": "Checking for law edits"
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/protect-secrets.sh",
+            "statusMessage": "Checking for secret access"
           }
         ]
       }
