@@ -157,10 +157,11 @@ external resources, no secrets set or printed. Anything that spends money or is 
 do the rest first, then stop and report what is blocked.
 
 ## Finish
-Commit your work on the task branch(es) above. Do not push or open PRs; the parent session reviews
-your diff and handles PRs. End with: worktree path, branch name(s) and head SHA(s), files changed,
-commands run with results, proof the new tests fail without the change, deviations and why, what is
-still owed, open questions.
+Commit your work on the task branch(es) above. Before finishing, run `check-agent-diff --base <base>`
+and `prove-red-green --base <base> -- <test-cmd>` when installed. Do not push or open PRs; the parent
+session reviews your diff and handles PRs. End with: worktree path, branch name(s) and head SHA(s),
+files changed, commands run with results, proof the new tests fail without the change, deviations and
+why, what is still owed, open questions.
 ```
 
 For a list of independent fixes with no plan file, replace the first two sections with the task
@@ -241,8 +242,28 @@ Send every subagent call in one message so they start together.
 
 ### In T3 Code (`delegate_task`)
 
-Call `orchestrator_capabilities` once first if you have not called it yet in this thread. Then call
-`delegate_task` once per subagent with:
+Never hardcode stale model IDs or assume the default short catalog lists every newly shipped flagship:
+
+1. Call `orchestrator_capabilities` once with no arguments before the first `delegate_task` call. Keep
+   only enabled providers (`canRunChildTask: true` and not disabled).
+2. Whenever `omittedModels > 0` on an enabled provider, run targeted
+   `orchestrator_capabilities(search: "<family>")` calls in parallel for relevant families (`claude`,
+   `gpt`, `gemini`, `grok`, `kimi`, `glm`, `deepseek`) so newly shipped frontier models are discovered.
+3. Record each candidate's exact `driverKind`, `providerInstanceId`, `id`, and **exact effort option
+   schema** (`reasoningEffort` on Codex, `effort` on Claude, `reasoning_effort` on Cursor,
+   `thought_level` on Antigravity) plus `contextWindow` (`1m`) when exposed. Never copy an option key
+   from one model to another without checking its live entry.
+4. Drop router aliases (`auto`, `default`), lightweight tiers (`nano`, `mini`, `flash`, `haiku`), and
+   any tier blocked by user instructions or org policy. Pick the newest flagship in a user-named
+   family unless they pinned a version; otherwise match model to task shape (newest coding flagship at
+   `medium` for scoped implementation, bumping to `high` for tricky concurrency/security or rework;
+   `1m`-context / multimodal flagship for cross-repo or media tasks; fast-turn models for interactive
+   CI/browser loops rather than high-TTFT specialists like Gemini 4 Carbon).
+5. If a delegate fails fast on entitlement, org policy, invalid model ID, or quota, cancel it if
+   needed, substitute the next-best available model for that worker's task once, and note the
+   substitution in the tracking table and final report.
+
+Then call `delegate_task` once per subagent with:
 
 - `title`: `<Project or effort> <letter>: <what it does> (Tasks N, M)`. The letter is how the
   briefs refer to each other.
@@ -252,14 +273,10 @@ Call `orchestrator_capabilities` once first if you have not called it yet in thi
 - `mode`: `"async"`.
 - `clientRequestId`: a stable slug such as `cloud-plan-b-backend`, so a retry doesn't start a
   second subagent.
-- `target`: pick the model and effort from `~/Dev/alex-skills/guidelines/AGENTS.md` ("Models and
-  effort") or from whatever the user explicitly requested, using the exact provider, instance,
-  model and option IDs from `orchestrator_capabilities` (for example `reasoningEffort` or `effort`).
-  Pick the newest version of a named model ("Opus" means the latest Opus listed) unless the user
-  gave a version. Never write a model ID from memory: IDs go stale and quietly pin subagents to an
-  old model. Omit `target` only when the user did not name a model and inheriting your current
-  model and effort is right. Say which model and effort you picked. If a named model is ambiguous,
-  ask; if it isn't available, say so and do not silently substitute.
+- `target`: pass the discovered `driverKind`, `providerInstanceId`, `model`, and exact `options`
+  above (omit `target` only when inheriting your current model and effort is right). Say which model
+  and effort you picked. If a named model is ambiguous, ask; if it isn't available, say so and do not
+  silently substitute.
 - Leave `runtimeMode` unset unless the user asked for supervised subagents.
 
 Record each returned `taskId` with its letter, tasks, and branch. Post a short launch summary

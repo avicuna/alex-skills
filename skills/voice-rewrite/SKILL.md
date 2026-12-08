@@ -119,7 +119,12 @@ Rationale: `references/design-notes.md`.
 - Never fabricate a fact or number.
 - Never alter technical claims, links, ticket IDs, or code blocks.
 - Never translate.
-- **Never send anything.** Show the draft and wait for explicit approval.
+- **Never send anything without authorization.** Show the draft and wait for
+  explicit approval unless you are running inside an automated or multi-step
+  workflow that already has standing authorization to publish. When invoked
+  mid-task in an authorized workflow, treat the rewrite as an inline step: pass
+  the rewritten text straight into the next tool call (`gh pr create`,
+  `gh issue create`, etc.) and do not end your turn after outputting it.
 
 ## Output
 

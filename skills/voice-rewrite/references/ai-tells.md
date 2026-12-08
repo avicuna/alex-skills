@@ -58,6 +58,15 @@ Mid-sentence bold for emphasis, emoji as bullet characters, headers on
 three-sentence sections, tables where prose would serve,
 "let me know if you'd like me to..." sign-offs.
 
+**Section labels.** Strip them from drafts: tickets, PR descriptions, chat,
+email, docs. That covers markup headings (`h2.`, `##`), standalone label lines
+("Description", "Acceptance criteria:", "Work out:"), and bold lead-in labels
+on bullets or paragraphs (`*Decision:* ...`, `**Timebox:** ...`). A human
+writes the opening paragraph and lets it carry the context, then uses a plain
+sentence to start the next part ("We're done when:"). Keep a heading only when
+the destination requires it, such as a template field the reader's tooling
+parses, and say in the changelog that you kept it.
+
 **Performative-deference closers.** Same family as the sign-off above, and just
 as common: "Happy to do it the other way if you'd rather...", "Happy to X if
 you prefer Y", "More than happy to...", "I can also do X if that works better".
