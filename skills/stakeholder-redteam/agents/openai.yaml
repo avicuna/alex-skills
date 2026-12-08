@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stakeholder Red-Team"
+  short_description: "Stress-test a PR, RFC, or demo against skeptical reviewer archetypes"
+  default_prompt: "Use $stakeholder-redteam to predict reviewer pushback, triage FIX/DEFEND/ALIGN, and draft a 30-second opener."
