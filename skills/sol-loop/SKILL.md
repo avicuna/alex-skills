@@ -40,25 +40,43 @@ Find the base after `git fetch origin`:
 
 The change is base to working tree in those paths, with untracked files.
 Use one diff command all rounds. State intent and out-of-scope in 1-2
-sentences. Run covering checks. Do not send code this change breaks. Note
+sentences. Run covering checks and `check-agent-diff --base <base>` (if
+installed). Do not send code this change breaks. Note
 missing or pre-failing checks in the brief.
 
 ## 2. Start Sol
 
-In T3, call `orchestrator_capabilities`. Pick the latest Sol unless the user
-named a version. Do not hardcode an ID. Set reasoning effort to `high` for
-round 1 and `medium` for later rounds, using the option the capabilities list
-for it (`reasoningEffort` in `target.options`). Left unset, Sol runs at its
-default, `low`. Record provider, model, and effort. Use `delegate_task`
-every round (`role: "review"`, `mode: "async"`). Save `taskId`. New
-`clientRequestId` per round. `childThreadId` is storage, not the next target.
-Do not use `t3_thread_send`, `create_threads`, or `t3_thread_launch` for
-review.
+In T3, call `orchestrator_capabilities`. Keep enabled providers
+(`canRunChildTask: true` and not disabled). Whenever `omittedModels > 0` on
+`codex` (or another enabled provider that serves OpenAI models), also call
+`orchestrator_capabilities(search: "sol")` (and `search: "gpt"` if needed) so
+newly shipped Sol generations are never missed. Pick the newest available Sol
+unless the user named a version (prefer `codex` when it carries the newest
+flagship). Do not hardcode an ID. Read the chosen Sol model's exact effort
+option schema from `orchestrator_capabilities` (usually `reasoningEffort` on
+`codex`) and set it to `high` for round 1 and `medium` for later rounds. Left
+unset, Sol runs at its default, `low`. Record provider, model, and effort only
+if exposed. Use `delegate_task` every round (`role: "review"`, `mode: "async"`).
+Save `taskId`. New `clientRequestId` per round. `childThreadId` is storage, not
+the next target. Do not use `t3_thread_send`, `create_threads`, or
+`t3_thread_launch` for review.
 
-If T3 tools are not listed, try one direct capability call. Outside T3, use
-a native Sol subagent at the same effort levels and keep its ID. In Claude
-Code, use a custom subagent only if it is set up to run Sol. If no route runs
-Sol, report the blocker. Do not substitute a model.
+If T3 tools are not listed, try one direct capability call. Outside T3:
+
+- **Claude Code:** discover the newest Sol slug from `~/.codex/models_cache.json`
+  (if present; validate it matches `^[A-Za-z0-9._:@/\[\],=-]+$` and quote it,
+  or omit `-m` to use Codex's default if the cache is absent — never hardcode a
+  stale version). Write the brief to `<scratch>/sol-round-<N>-brief.md` (where
+  `<scratch>` is `mktemp -d` outside the repo) and run `codex exec` read-only
+  as a background command (`-c model_reasoning_effort=high` for round 1,
+  `medium` from round 2 on). Read the `-o` file for the reply.
+- **Codex:** use a native Sol subagent (newest Sol available) at the same effort
+  levels and keep its ID.
+
+If the chosen Sol fails fast on entitlement, org policy, or invalid model ID,
+fall back once to the next-newest available Sol in the live catalog and note it
+in the report. If no route runs Sol, report the blocker. Do not substitute a
+non-Sol model.
 
 Do not edit scoped files while review runs. Wait for the notice. Do not
 poll or start a second reviewer. Timeout, error, or no reply is not

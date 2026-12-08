@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# rea-sandbox: run pinned morluto/rea (rea-agents) one-off CLI commands inside
+# an ephemeral, network-isolated, read-only OrbStack/Docker container.
+#
+# Solves two local constraints at once:
+#   1. Host Node.js may sit below rea-agents's engine floor (24.22.1+ / 26.12.1+).
+#   2. Keeps untrusted binaries and optional native postinstall scripts off the host.
+#
+# Usage:
+#   rea-sandbox [--build] [--dry-run] <rea-subcommand> <local-target-path> [rea-args...]
+#
+# Examples:
+#   rea-sandbox audit-release-exposure ./build/MyApp.app --json
+#   rea-sandbox inspect-go-binary ./bin/myapp --json
+#   rea-sandbox inspect-artifact ./archive.zip --detail summary --json
+set -euo pipefail
+
+REA_VERSION="${REA_VERSION:-7.0.0}"
+REA_NODE_IMAGE="${REA_NODE_IMAGE:-node:24-slim}"
+IMAGE_TAG="${REA_SANDBOX_IMAGE:-rea-sandbox:${REA_VERSION}}"
+
+build_only=false
+force_build=false
+dry_run=false
+
+usage() {
+  cat <<'EOF'
+Usage: rea-sandbox [--build] [--dry-run] <rea-subcommand> <local-target-path> [rea-args...]
+       rea-sandbox --build [--dry-run]
+
+Runs pinned rea-agents inside an ephemeral container (--network=none, --read-only,
+--cap-drop=ALL, target mounted :ro at /target). Never mounts $HOME or secrets.
+
+Environment overrides:
+  REA_VERSION        Pinned rea-agents npm version (default: 7.0.0)
+  REA_NODE_IMAGE     Base Node image >=24.22.1 (default: node:24-slim)
+  REA_SANDBOX_IMAGE  Local Docker image tag (default: rea-sandbox:<REA_VERSION>)
+EOF
+}
+
+fail() {
+  printf 'rea-sandbox: %s\n' "$1" >&2
+  exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --build)
+      force_build=true
+      shift
+      ;;
+    --dry-run)
+      dry_run=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      fail "unknown option: $1 (pass REA flags after <local-target-path>)"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$#" -eq 0 ]; then
+  if [ "$force_build" = true ]; then
+    build_only=true
+  else
+    usage >&2
+    exit 2
+  fi
+fi
+
+build_image() {
+  local tmp_ctx
+  tmp_ctx=$(mktemp -d)
+  trap 'rm -rf "${tmp_ctx:-}"' RETURN
+  cat > "$tmp_ctx/Dockerfile" <<EOF
+FROM ${REA_NODE_IMAGE}
+RUN npm install -g --omit=optional --ignore-scripts "rea-agents@${REA_VERSION}" \\
+    && npm cache clean --force
+USER node
+WORKDIR /tmp
+ENTRYPOINT ["rea"]
+EOF
+  if [ "$dry_run" = true ]; then
+    printf '[dry-run] docker build -t %q %q (FROM %s, rea-agents@%s --omit=optional --ignore-scripts)\n' \
+      "$IMAGE_TAG" "$tmp_ctx" "$REA_NODE_IMAGE" "$REA_VERSION"
+    return 0
+  fi
+  command -v docker >/dev/null 2>&1 || fail "docker CLI not found (start OrbStack or Docker Desktop)"
+  docker build -t "$IMAGE_TAG" "$tmp_ctx" >&2
+}
+
+if [ "$build_only" = true ]; then
+  build_image
+  exit 0
+fi
+
+[ "$#" -ge 2 ] || fail "expected <rea-subcommand> <local-target-path> [rea-args...]"
+subcmd="$1"
+raw_target="$2"
+shift 2
+
+case "$subcmd" in
+  setup|mcp|update)
+    fail "refusing '$subcmd' in sandbox mode; rea-sandbox is for one-off CLI inspection only"
+    ;;
+esac
+
+[ -e "$raw_target" ] || fail "target path does not exist: $raw_target"
+
+# Resolve canonical absolute path without GNU readlink -f portability issues.
+abs_target="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$raw_target")"
+base_name="$(basename "$abs_target")"
+
+# Fail closed on common secret locations so they are never mounted into a container.
+case "$abs_target" in
+  "$HOME/.secrets"|"$HOME/.secrets/"*|"$HOME/.ssh"|"$HOME/.ssh/"*|"$HOME/.aws"|"$HOME/.aws/"*)
+    fail "refusing to mount sensitive host directory: $abs_target"
+    ;;
+esac
+case "$base_name" in
+  .env|.env.*|*.pem|*.key|id_rsa|id_ed25519)
+    case "$base_name" in
+      .env.example|.env.sample|.env.template) ;;
+      *) fail "refusing to mount potential secret file: $abs_target" ;;
+    esac
+    ;;
+esac
+
+# Preserve filename/extension (e.g. .app, .asar, .har, .db) so REA format detection works.
+container_target="/target/${base_name}"
+
+if [ "$force_build" = true ]; then
+  build_image
+elif [ "$dry_run" = false ]; then
+  command -v docker >/dev/null 2>&1 || fail "docker CLI not found (start OrbStack or Docker Desktop)"
+  if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    printf 'rea-sandbox: building %s (one-time)...\n' "$IMAGE_TAG" >&2
+    build_image
+  fi
+fi
+
+docker_cmd=(
+  docker run --rm
+  --network=none
+  --read-only
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+  --pids-limit=256
+  --memory=2g
+  --cpus=2
+  --tmpfs /tmp:rw,noexec,nosuid,size=256m
+  --tmpfs /home/node:rw,noexec,nosuid,size=128m
+  -e HOME=/home/node
+  -e NO_COLOR=1
+  -v "${abs_target}:${container_target}:ro"
+  "$IMAGE_TAG"
+  "$subcmd"
+  "$container_target"
+  "$@"
+)
+
+if [ "$dry_run" = true ]; then
+  printf '[dry-run]'
+  printf ' %q' "${docker_cmd[@]}"
+  printf '\n'
+  exit 0
+fi
+
+exec "${docker_cmd[@]}"

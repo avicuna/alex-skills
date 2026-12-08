@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""mine-sendbacks: extract human follow-up corrections ("send-backs") from local Claude Code, Codex, and T3 Code logs.
+
+Zero-dependency Python 3 CLI. Scans ~/.claude/projects/*/*.jsonl, ~/.codex/sessions/**/*.jsonl,
+and ~/.t3/userdata/statev2.sqlite (strictly read-only), filters out sidechains, compaction
+continuations, task notifications, skill injections, and automated/delegated prompts, scrubs
+secret-shaped strings, and prints a bounded summary for skill/rule triage.
+
+Usage:
+    mine-sendbacks [--days 14] [--project SUBSTR] [--limit 40] [--all-followups] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import asdict, dataclass
+import datetime as dt
+import glob
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+UTC = dt.timezone.utc
+
+# Prefixes marking non-human or system-injected user payloads observed in real JSONL logs.
+_AUTOMATED_PREFIXES = (
+    "This session is being continued from a previous conversation",
+    "<task-notification>",
+    "<command-name>",
+    "<local-command-",
+    "(Re-invocation of /",
+    "Base directory for this skill:",
+    "[T3 Code: scheduled task ",
+    "[T3 Code: the agent in T3 thread ",
+    "[Request interrupted by user]",
+    "You are one seat on a multi-model review council",
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<INSTRUCTIONS>",
+)
+
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+_T3_ORCH_RE = re.compile(
+    r"<t3_code_orchestration_instructions>.*?</t3_code_orchestration_instructions>",
+    re.DOTALL,
+)
+_T3_CITATION_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)]+\)\s*")
+_USER_REQ_RE = re.compile(r"<user_request>(.*?)</user_request>", re.DOTALL)
+
+# High-signal cues where the human pushes back, corrects, or asks for rework.
+_CUE_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "correction",
+        re.compile(
+            r"(?:^|\b)(?:no[,!.\s]|nope\b|wrong\b|incorrect\b|that'?s\s+not\b|not\s+what\s+i\b|"
+            r"actually[,!\s]|wait[,!\s]|hold\s+on\b|you\s+misread|you\s+missed|you\s+forgot|"
+            r"you\s+didn'?t|you\s+broke|doesn'?t\s+work|still\s+(?:broken|failing|wrong|missing)|"
+            r"that\s+(?:broke|failed)|why\s+did\s+you)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "constraint",
+        re.compile(
+            r"\b(?:don'?t|do\s+not|never|stop\s+(?:doing|adding|using|editing)|avoid\s+using|"
+            r"instead\s+of|rather\s+than|keep\s+it\s+to|leave\s+.*\s+alone|revert|undo|roll\s*back)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rework",
+        re.compile(
+            r"\b(?:redo|rewrite|try\s+again|fix\s+(?:that|this|the)|strip\s+(?:out|the)|"
+            r"remove\s+(?:that|this|the)|drop\s+(?:that|the)|too\s+(?:long|verbose|much|broad|noisy)|"
+            r"shorter|more\s+concise|less\s+verbose|still\s+has)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "missed_step",
+        re.compile(
+            r"\b(?:forgot\s+to|missed\s+the|also\s+need|you\s+skipped|didn'?t\s+(?:run|check|update|add|remove|test)|"
+            r"where\s+is\s+the|did\s+you\s+(?:check|verify|run|test))\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----"), "[REDACTED:PEM]"),
+    (re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b"), "[REDACTED:API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "[REDACTED:GH_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED:GH_PAT]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"), "[REDACTED:GL_TOKEN]"),
+    (re.compile(r"\bxox[bpas]-[A-Za-z0-9-]{16,}\b"), "[REDACTED:SLACK_TOKEN]"),
+    (re.compile(r"\bntn_[A-Za-z0-9_-]{16,}\b"), "[REDACTED:NOTION_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED:AWS_KEY]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b"), "Bearer [REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED:JWT]"),
+    (re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+"), r"\1=[REDACTED]"),
+]
+
+
+@dataclass
+class SendbackItem:
+    ts: str
+    harness: str
+    project: str
+    session_id: str
+    human_turn: int
+    cues: list[str]
+    user_text: str
+    prev_assistant: str
+
+
+def scrub_secrets(text: str) -> str:
+    out = text
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def clean_user_text(raw: str) -> str:
+    text = _SYSTEM_REMINDER_RE.sub("", raw)
+    text = _T3_ORCH_RE.sub("", text)
+    text = _T3_CITATION_RE.sub("[quote] ", text)
+    m = _USER_REQ_RE.search(text)
+    if m:
+        text = m.group(1)
+    return " ".join(text.split()).strip()
+
+
+def is_automated_prompt(text: str) -> bool:
+    if not text:
+        return True
+    for prefix in _AUTOMATED_PREFIXES:
+        if text.startswith(prefix):
+            return True
+    return False
+
+
+def match_cues(text: str) -> list[str]:
+    return [name for name, pat in _CUE_RULES if pat.search(text)]
+
+
+def clip(text: str, max_chars: int) -> str:
+    one_line = " ".join(text.split())
+    if len(one_line) <= max_chars:
+        return one_line
+    return one_line[: max_chars - 3].rstrip() + "..."
+
+
+def parse_ts(value: str | None, fallback_epoch: float) -> dt.datetime:
+    if value:
+        try:
+            parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return dt.datetime.fromtimestamp(fallback_epoch, tz=UTC)
+
+
+def project_name_from_cwd(cwd: str | None, fallback: str) -> str:
+    if cwd:
+        base = os.path.basename(cwd.rstrip("/"))
+        if base:
+            return base
+    return fallback
+
+
+def _extract_claude_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        has_tool_result = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+        if has_tool_result:
+            return None
+        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def _extract_claude_assistant_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(parts)
+    return ""
+
+
+def scan_claude(
+    claude_dir: Path,
+    since: dt.datetime,
+    all_followups: bool,
+    project_filter: str | None,
+) -> tuple[int, int, list[SendbackItem]]:
+    items: list[SendbackItem] = []
+    sessions_scanned = 0
+    human_turns_total = 0
+
+    pattern = str(claude_dir / "*" / "*.jsonl")
+    for path_str in glob.glob(pattern):
+        path = Path(path_str)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < since.timestamp():
+            continue
+
+        sessions_scanned += 1
+        session_id = path.stem
+        fallback_proj = path.parent.name
+        last_assistant = ""
+        human_turn = 0
+        seen_assistant = False
+
+        try:
+            fh = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("isSidechain"):
+                    continue
+
+                rec_type = obj.get("type")
+                if rec_type == "assistant":
+                    txt = _extract_claude_assistant_text(obj.get("message", {}).get("content"))
+                    if txt.strip():
+                        last_assistant = txt
+                        seen_assistant = True
+                    continue
+
+                if rec_type != "user":
+                    continue
+                if obj.get("isMeta") or obj.get("promptSource") == "system":
+                    continue
+                if obj.get("turnOrigin") == "task_notification":
+                    continue
+
+                raw = _extract_claude_text(obj.get("message", {}).get("content"))
+                if raw is None:
+                    continue
+                cleaned = clean_user_text(raw)
+                if is_automated_prompt(cleaned):
+                    continue
+
+                ts = parse_ts(obj.get("timestamp"), mtime)
+                if ts < since:
+                    human_turn += 1
+                    continue
+
+                project = project_name_from_cwd(obj.get("cwd"), fallback_proj)
+                if project_filter and project_filter.lower() not in project.lower():
+                    human_turn += 1
+                    continue
+
+                human_turns_total += 1
+                if seen_assistant and human_turn >= 1:
+                    cues = match_cues(cleaned)
+                    if all_followups or cues:
+                        items.append(
+                            SendbackItem(
+                                ts=ts.strftime("%Y-%m-%d %H:%M"),
+                                harness="claude",
+                                project=project,
+                                session_id=session_id[:8],
+                                human_turn=human_turn,
+                                cues=cues if cues else ["followup"],
+                                user_text=clip(scrub_secrets(cleaned), 240),
+                                prev_assistant=clip(scrub_secrets(last_assistant), 160),
+                            )
+                        )
+                human_turn += 1
+
+    return sessions_scanned, human_turns_total, items
+
+
+def _extract_codex_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") in ("input_text", "output_text", "text")
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def scan_codex(
+    codex_dir: Path,
+    since: dt.datetime,
+    all_followups: bool,
+    project_filter: str | None,
+) -> tuple[int, int, list[SendbackItem]]:
+    items: list[SendbackItem] = []
+    sessions_scanned = 0
+    human_turns_total = 0
+
+    pattern = str(codex_dir / "**" / "rollout-*.jsonl")
+    for path_str in glob.glob(pattern, recursive=True):
+        path = Path(path_str)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < since.timestamp():
+            continue
+
+        sessions_scanned += 1
+        session_id = path.stem[-12:]
+        project = "codex"
+        last_assistant = ""
+        human_turn = 0
+        seen_assistant = False
+        # Avoid double-counting when both event_msg.user_message and response_item.message emit the same text.
+        last_seen_user = ""
+
+        try:
+            fh = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                rec_type = obj.get("type")
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+
+                if rec_type == "session_meta":
+                    project = project_name_from_cwd(payload.get("cwd"), project)
+                    continue
+
+                if rec_type == "event_msg" and payload.get("type") == "agent_message":
+                    msg = str(payload.get("message", ""))
+                    if msg.strip():
+                        last_assistant = msg
+                        seen_assistant = True
+                    continue
+
+                if rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
+                    msg = _extract_codex_text(payload.get("content"))
+                    if msg.strip():
+                        last_assistant = msg
+                        seen_assistant = True
+                    continue
+
+                raw_user: str | None = None
+                if rec_type == "event_msg" and payload.get("type") == "user_message":
+                    raw_user = str(payload.get("message", ""))
+                elif rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+                    raw_user = _extract_codex_text(payload.get("content"))
+
+                if raw_user is None:
+                    continue
+
+                cleaned = clean_user_text(raw_user)
+                if is_automated_prompt(cleaned) or cleaned == last_seen_user:
+                    continue
+                last_seen_user = cleaned
+
+                ts = parse_ts(obj.get("timestamp"), mtime)
+                if ts < since:
+                    human_turn += 1
+                    continue
+                if project_filter and project_filter.lower() not in project.lower():
+                    human_turn += 1
+                    continue
+
+                human_turns_total += 1
+                if seen_assistant and human_turn >= 1:
+                    cues = match_cues(cleaned)
+                    if all_followups or cues:
+                        items.append(
+                            SendbackItem(
+                                ts=ts.strftime("%Y-%m-%d %H:%M"),
+                                harness="codex",
+                                project=project,
+                                session_id=session_id,
+                                human_turn=human_turn,
+                                cues=cues if cues else ["followup"],
+                                user_text=clip(scrub_secrets(cleaned), 240),
+                                prev_assistant=clip(scrub_secrets(last_assistant), 160),
+                            )
+                        )
+                human_turn += 1
+
+    return sessions_scanned, human_turns_total, items
+
+
+def scan_t3(
+    t3_db: Path,
+    since: dt.datetime,
+    all_followups: bool,
+    project_filter: str | None,
+) -> tuple[int, int, list[SendbackItem]]:
+    """Read top-level human T3 Code threads from statev2.sqlite (strictly read-only)."""
+    items: list[SendbackItem] = []
+    if not t3_db.is_file():
+        return 0, 0, items
+
+    try:
+        con = sqlite3.connect(f"file:{t3_db}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return 0, 0, items
+
+    since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    threads_seen: set[str] = set()
+    human_turns_total = 0
+
+    try:
+        rows = con.execute(
+            """
+            SELECT m.thread_id, m.created_at, m.role,
+                   COALESCE(p.title, t.project_id, 't3'),
+                   COALESCE(t.default_provider, 't3'),
+                   m.payload_json, m.search_text
+            FROM orchestration_v2_projection_messages m
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
+            WHERE t.updated_at >= ?
+              AND t.deleted_at IS NULL
+              AND m.thread_id NOT IN (
+                  SELECT child_thread_id
+                  FROM orchestration_v2_projection_subagents
+                  WHERE child_thread_id IS NOT NULL
+              )
+            ORDER BY m.thread_id, m.created_at
+            """,
+            (since_iso,),
+        ).fetchall()
+    except sqlite3.Error:
+        return 0, 0, items
+    finally:
+        con.close()
+
+    by_thread: dict[str, list[tuple[str, str, str, str, str | None, str | None]]] = {}
+    for thread_id, created_at, role, proj, prov, pj, search_text in rows:
+        by_thread.setdefault(thread_id, []).append((created_at, role, proj, prov, pj, search_text))
+
+    for thread_id, msgs in by_thread.items():
+        threads_seen.add(thread_id)
+        last_assistant = ""
+        human_turn = 0
+        seen_assistant = False
+
+        for created_at, role, proj, prov, pj, search_text in msgs:
+            payload: dict[str, object] = {}
+            if pj:
+                try:
+                    loaded = json.loads(pj)
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                except json.JSONDecodeError:
+                    payload = {}
+
+            text = str(payload.get("text") or search_text or "")
+            if role == "assistant":
+                if text.strip():
+                    last_assistant = text
+                    seen_assistant = True
+                continue
+
+            if role != "user":
+                continue
+
+            # Keep only genuine human messages (exclude delegated completions, agent notifications, MCP injections).
+            if payload.get("createdBy") not in (None, "user"):
+                continue
+            if payload.get("notification") or payload.get("delegatedCompletion"):
+                continue
+
+            cleaned = clean_user_text(text)
+            if is_automated_prompt(cleaned):
+                continue
+
+            ts = parse_ts(created_at, since.timestamp())
+            if ts < since:
+                human_turn += 1
+                continue
+            if project_filter and project_filter.lower() not in proj.lower():
+                human_turn += 1
+                continue
+
+            human_turns_total += 1
+            if seen_assistant and human_turn >= 1:
+                cues = match_cues(cleaned)
+                if all_followups or cues:
+                    items.append(
+                        SendbackItem(
+                            ts=ts.strftime("%Y-%m-%d %H:%M"),
+                            harness=f"t3/{prov}",
+                            project=proj,
+                            session_id=thread_id[:8],
+                            human_turn=human_turn,
+                            cues=cues if cues else ["followup"],
+                            user_text=clip(scrub_secrets(cleaned), 240),
+                            prev_assistant=clip(scrub_secrets(last_assistant), 160),
+                        )
+                    )
+            human_turn += 1
+
+    return len(threads_seen), human_turns_total, items
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Mine human send-backs from Claude Code, Codex, and T3 Code logs.")
+    parser.add_argument("--days", type=int, default=14, help="Lookback window in days (default: 14)")
+    parser.add_argument("--project", help="Case-insensitive project name substring filter")
+    parser.add_argument("--limit", type=int, default=40, help="Max send-back items to output (default: 40)")
+    parser.add_argument("--all-followups", action="store_true", help="Include all human follow-up turns, not just cue matches")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON for agent consumption")
+    parser.add_argument("--claude-dir", default="~/.claude/projects", help="Claude projects log directory")
+    parser.add_argument("--codex-dir", default="~/.codex/sessions", help="Codex sessions log directory")
+    parser.add_argument("--t3-db", default="~/.t3/userdata/statev2.sqlite", help="T3 Code statev2.sqlite path")
+    args = parser.parse_args(argv)
+
+    if args.days < 1 or args.limit < 1:
+        print("mine-sendbacks: --days and --limit must be >= 1", file=sys.stderr)
+        return 2
+
+    since = dt.datetime.now(tz=UTC) - dt.timedelta(days=args.days)
+    c_sessions, c_turns, c_items = scan_claude(
+        Path(os.path.expanduser(args.claude_dir)), since, args.all_followups, args.project
+    )
+    x_sessions, x_turns, x_items = scan_codex(
+        Path(os.path.expanduser(args.codex_dir)), since, args.all_followups, args.project
+    )
+    t_sessions, t_turns, t_items = scan_t3(
+        Path(os.path.expanduser(args.t3_db)), since, args.all_followups, args.project
+    )
+
+    all_items = sorted(c_items + x_items + t_items, key=lambda x: x.ts, reverse=True)
+    shown = all_items[: args.limit]
+    by_project = Counter(it.project for it in all_items)
+    by_cue = Counter(cue for it in all_items for cue in it.cues)
+
+    summary = {
+        "days": args.days,
+        "since_utc": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sessions_scanned": {"claude": c_sessions, "codex": x_sessions, "t3": t_sessions},
+        "human_turns": {"claude": c_turns, "codex": x_turns, "t3": t_turns},
+        "sendbacks_matched": len(all_items),
+        "returned": len(shown),
+        "truncated": len(all_items) > len(shown),
+        "top_projects": by_project.most_common(10),
+        "top_cues": by_cue.most_common(10),
+    }
+
+    if args.json:
+        print(json.dumps({"summary": summary, "items": [asdict(it) for it in shown]}, indent=2))
+        return 0
+
+    print(
+        f"mine-sendbacks (last {args.days}d): "
+        f"{c_sessions} Claude + {x_sessions} Codex + {t_sessions} T3 threads | "
+        f"{c_turns + x_turns + t_turns} human turns | {len(all_items)} matched (showing {len(shown)})"
+    )
+    if by_project:
+        proj_str = ", ".join(f"{p} ({n})" for p, n in by_project.most_common(6))
+        print(f"Top projects: {proj_str}")
+    if by_cue:
+        cue_str = ", ".join(f"{c} ({n})" for c, n in by_cue.most_common(6))
+        print(f"Cue breakdown: {cue_str}")
+    print()
+
+    for it in shown:
+        cues_tag = ",".join(it.cues)
+        print(f"[{it.ts}] ({it.harness}/{it.project} #{it.session_id} turn {it.human_turn}) [{cues_tag}]")
+        if it.prev_assistant:
+            print(f"  prev: {it.prev_assistant}")
+        print(f"  user: {it.user_text}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

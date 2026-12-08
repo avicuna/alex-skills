@@ -1,0 +1,4 @@
+interface:
+  display_name: "Topic Deep Dive"
+  short_description: "Primary-source general research with evidence-quality audit and local workflow application"
+  default_prompt: "Use $topic-deep-dive to research this topic from primary sources, audit evidence quality, and summarize concrete takeaways."

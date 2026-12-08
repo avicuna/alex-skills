@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mine Send-Backs"
+  short_description: "Mine local transcripts for recurring human rework and triage into rules, guards, or skills"
+  default_prompt: "Use $mine-sendbacks to mine recent transcripts for recurring friction and propose minimal fixes."

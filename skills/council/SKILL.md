@@ -15,23 +15,28 @@ or feedback: one strong model each from Claude, Codex, and Google, at high
 reasoning effort. If the user's instructions name council members, use those.
 Otherwise pick the latest flagship model from each of the three providers:
 
-- **Claude** (`claudeAgent`): latest Claude Opus.
+- **Claude** (`claudeAgent`): latest Claude Opus (skip any org-blocked tier).
 - **Codex** (`codex`): latest GPT Sol.
-- **Google** (`antigravity`, or a Google/Gemini provider if present): latest
-  flagship Gemini model (the top non-Flash, non-Orchestrator `gemini-*` model,
-  e.g. Gemini 4 Neon). Ignore non-Gemini models listed under Antigravity (such
-  as Claude or GPT-OSS) so each seat stays on its own model family.
+- **Google** (`antigravity`, `cursor`, or another Google/Gemini provider if
+  present): latest flagship Gemini model (the top non-Flash, non-Orchestrator
+  `gemini-*` model, e.g. Gemini 4 Neon or Gemini 4 Carbon). Ignore non-Gemini
+  models listed under a multi-model provider so each seat stays on its own model
+  family.
 
 In T3 Code, call `orchestrator_capabilities` to resolve current model IDs and
-effort option names rather than hardcoding versions, then use `delegate_task`
-to start one delegate per model in parallel. Set high reasoning effort on every
-delegate via `target.options` using the option the capabilities list for that
-provider (`effort: "high"` on Claude, `reasoningEffort: "high"` on Codex,
-`thought_level: "high"` on Antigravity); defaults differ by model, and Codex
-Sol defaults to `low`. Elsewhere, use the harness's subagent tools if they can
-run all three providers' models. Do not use a multi-model MCP server, such as
-AI Council, for this skill. If any of the three providers or a named member is
-unavailable, report it instead of substituting.
+effort option names rather than hardcoding versions. Keep enabled providers
+(`canRunChildTask: true` and not disabled), and whenever `omittedModels > 0`,
+run targeted `orchestrator_capabilities(search: ...)` calls (`claude`, `sol`,
+`gemini`) so newly shipped models are never missed. Use `delegate_task` to start
+one delegate per model in parallel, setting high reasoning effort on every
+delegate via `target.options` using the exact option key listed for that model
+(`effort: "high"` on Claude, `reasoningEffort: "high"` on Codex,
+`thought_level: "high"` on Antigravity, `reasoning_effort: "high"` on Cursor);
+defaults differ by model, and Codex Sol defaults to `low`. Elsewhere, use the
+harness's subagent tools if they can run all three providers' models. Do not use
+a multi-model MCP server, such as AI Council, for this skill. If any of the
+three providers or a named member is unavailable, report it instead of
+substituting.
 
 Give each delegate the request and relevant context. For review or feedback,
 keep their work read-only. Collect their responses and summarize the useful

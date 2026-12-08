@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tech Deep Dive"
+  short_description: "Primary-source repo, security, telemetry, and benchmark audit plus fit assessment"
+  default_prompt: "Use $tech-deep-dive to audit this repo or technology from primary sources and assess fit."

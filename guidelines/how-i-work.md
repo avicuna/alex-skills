@@ -7,7 +7,7 @@ This is the process behind the rules in `AGENTS.md` and which skill I use at eac
 1. **Work out the design** with `brainstorming` when the what or the how is unclear. Skip it when I already have a clear spec. The design doc goes in the repo's `notes/` folder so it never ends up in git.
 2. **Write the plan** with `writing-plans`. Each task is a self-contained handoff: goal, context and decisions, files, acceptance criteria, out of scope, test command. If something gets decided in chat after the plan is written, it goes into the plan file before the next task starts.
 3. **Execute one task at a time.** Each task goes to a subagent or a background Codex job in its own worktree. The job reports back what it changed, what it ran, where it deviated and why, and what's still open.
-4. **Review the diff before the test results.** A simple task that came back as a big diff with new state or flags gets cut back first, even if the tests pass.
+4. **Review the diff before the test results.** Run `check-agent-diff` and `prove-red-green` so mechanical issues (skipped tests, snapshot echoes, silent fallbacks, tautological tests, law edits) fail fast. A simple task that came back as a big diff with new state or flags gets cut back first, even if the tests pass.
 5. **Get a second opinion** with `sol-loop` for most changes, or `council` for significant ones: new subsystems, security-sensitive or cross-service code. Check what the reviewers claim against the code before acting on it. Several models agreeing doesn't make them right.
 6. **File the PR** with `file-pr`. It leads with the problem, not an inventory of changes.
 7. **Watch it through** with `babysit-pr`. Fix the real findings and push back on the wrong ones.
@@ -15,9 +15,9 @@ This is the process behind the rules in `AGENTS.md` and which skill I use at eac
 
 ## Models and effort
 
-Higher effort pays off on hard, long coding work and barely moves research or questions. Running lower and re-running only the failures at a higher level keeps nearly the same pass rate for about half the cost, so effort goes up after something fails, not before. The research behind this is in `~/dev/kb/agent-workflow/model-routing-and-effort-2026-11-13.md`.
+Higher effort pays off on hard, long coding work and barely moves research or questions. Running lower and re-running only the failures at a higher level keeps nearly the same pass rate for about half the cost, so effort goes up after something fails, not before.
 
-- **My own sessions:** Opus at `high`. `xhigh` for a hard bug or an architecture question, `max` only for a single problem `high` already got wrong. Status checks, overviews and questions get `medium`.
+- **My own sessions:** Opus at `high`. `xhigh` for a hard bug or an architecture question, `max` only for a single problem `high` already got wrong. Status checks, overviews and questions get `medium`. High-TTFT specialists (like Gemini 4 Carbon) are reserved for deep one-shot lifts (long-context sweeps, hard root-cause, security, media) with parallel-batched tool calls — never scheduled or fast multi-turn loops.
 - **Codex jobs:** `medium`, on Terra for mechanical tasks and Sol for logic. A failed test or a review blocker sends the task back to Sol at `high`.
 - **Reviews:** `sol-loop` runs round 1 at `high` and later rounds at `medium`. `council` and `design-critique` run at `high`.
 - **Searching:** Haiku through the `Explore` subagent. It costs about a fortieth of Opus per token, and finding things doesn't need judgment.
@@ -61,7 +61,7 @@ Evidence for one of these doesn't prove the others. Each claim gets an ID and a 
 ## Working with agents
 
 - **Rules vs knowledge.** The global instructions file only holds rules. Knowledge goes in memory files that load on demand. A bloated instructions file gets followed less.
-- **Three homes for knowledge.** What an agent needs to work in one repo goes in that repo's `AGENTS.md`. What an agent should remember about me goes in memory. What I've learned that outlives a project goes in `~/dev/kb`, a plain git repo, so Claude and Codex can both read it and it's backed up. `notes/` is for working documents and isn't backed up.
+- **Three homes for knowledge.** What an agent needs to work in one repo goes in that repo's `AGENTS.md`. What an agent should remember about me goes in memory. What I've learned that outlives a project goes in `~/dev/field-notes`, a plain git repo, so Claude, Codex and Cursor can all read it and it's backed up. `notes/` is for working documents and isn't backed up.
 - **Subtract first.** Every plan task and agent brief starts by asking what can be reused or deleted. New machinery needs a reason.
 - **Ask everything up front** before leaving work unattended, so a run doesn't stall overnight on one permission prompt.
 - **Check, don't remember.** A background job's status comes from checking it, not from what I think I started.
@@ -76,6 +76,6 @@ Evidence for one of these doesn't prove the others. Each claim gets an ID and a 
 | Specs, plans, investigations, drafts | `<project>/notes/`, excluded with `/notes/` in `.git/info/exclude` |
 | Worktrees | `<repo>/.claude/worktrees/` or `~/dev/.worktrees/`, removed after merge |
 | Backlog | the repo's GitHub issues |
-| Cross-project knowledge | `~/dev/kb/` |
+| Cross-project knowledge | `~/dev/field-notes/` |
 | Throwaway output | the session scratchpad |
 | Credentials | `~/.secrets/` (dir 700, files 600) |

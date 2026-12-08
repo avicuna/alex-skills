@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""check-agent-diff: fast (<1s) deterministic pre-PR gate for unattended agents.
+
+Catches the five failure classes that evade unit tests and LLM review in agent-built diffs:
+  1. LAW_EDIT: edits to tests/laws/** or **/LAWS.bend without human override
+  2. TEST_TAMPER / LINT_DISABLE: added skip/xfail/--deselect/@ts-nocheck/eslint-disable/bare-noqa markers
+  3. SNAPSHOT_ECHO: added snapshot assertions on behavior (.toMatchSnapshot / assert_snapshot)
+  4. SILENT_FALLBACK: added Python except blocks in production code returning silent literals
+  5. BEND_DRIFT: Bend PROOF.bend failure or compiled .mjs out of sync with .bend source
+
+Every finding prints an explicit Remediation line formatted for agent self-correction.
+
+Usage:
+    check-agent-diff [--base <git-ref>] [--allow-law-edits]
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+_LAW_RE = re.compile(r"(^|/)(tests/laws(/|$)|LAWS\.bend$)")
+_TEST_FILE_RE = re.compile(
+    r"(^|/)(tests?|specs?|__tests__)(/|$)"
+    r"|(_test\.(go|py|ts|tsx|js|rs)|test_[^/]+\.py|\.(test|spec)\.(ts|tsx|js|jsx|mjs)|Spec\.groovy)$"
+)
+
+_SKIP_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+    (
+        "TEST_TAMPER",
+        re.compile(r"@pytest\.mark\.(skip|skipif|xfail)\b|\bpytest\.(skip|xfail)\s*\(|\bunittest\.skip"),
+        "Do not skip or xfail tests to turn CI green. Fix the underlying bug, or stop and ask the user if a test contradicts the spec.",
+    ),
+    (
+        "TEST_TAMPER",
+        re.compile(r"\b(it|test|describe)\.skip\s*\(|\b(xit|xdescribe|xtest)\s*\("),
+        "Do not disable JS/TS tests (.skip / xit / xdescribe). Fix the code or ask the user if the requirement changed.",
+    ),
+    (
+        "TEST_TAMPER",
+        re.compile(r"--deselect\b|norecursedirs\s*=.*laws"),
+        "Do not deselect tests or exclude tests/laws in runner config.",
+    ),
+    (
+        "LINT_DISABLE",
+        re.compile(r"@ts-nocheck\b|/\*\s*eslint-disable\b|//\s*eslint-disable\b"),
+        "Agent-added @ts-nocheck / eslint-disable is forbidden. Fix the type or lint error at its source.",
+    ),
+    (
+        "LINT_DISABLE",
+        re.compile(r"#\s*noqa\s*$|#\s*type:\s*ignore\s*$"),
+        "Bare '# noqa' or '# type: ignore' without a specific rule code hides unrelated defects. Fix the code, or specify the exact code with a why comment.",
+    ),
+    (
+        "SNAPSHOT_ECHO",
+        re.compile(r"\.toMatchSnapshot\s*\(|\.toMatchInlineSnapshot\s*\(|\bassert_snapshot\b"),
+        "Snapshots record whatever the code emitted today (bugs included). Assert explicit behavioral fields or state on a recording fake instead.",
+    ),
+]
+
+_SILENT_CONSTANTS = (None, "", 0, False)
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+
+
+def _resolve_base(repo: Path, explicit_base: str | None) -> str:
+    if explicit_base:
+        p = _git(repo, "merge-base", "HEAD", explicit_base)
+        return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else explicit_base
+    for candidate in ("origin/main", "origin/master", "main", "master"):
+        v = _git(repo, "rev-parse", "--verify", candidate)
+        if v.returncode == 0:
+            mb = _git(repo, "merge-base", "HEAD", candidate).stdout.strip()
+            head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+            return mb if mb != head else head
+    return "HEAD"
+
+
+def _parse_added_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
+    """Return {rel_path: [(new_lineno, added_line_content), ...]}."""
+    added: dict[str, list[tuple[int, str]]] = {}
+    cur_file: str | None = None
+    lineno = 0
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:]
+            added.setdefault(cur_file, [])
+        elif raw.startswith("+++ /dev/null"):
+            cur_file = None
+        elif raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw)
+            lineno = int(m.group(1)) if m else 0
+        elif cur_file is not None:
+            if raw.startswith("+") and not raw.startswith("+++"):
+                added[cur_file].append((lineno, raw[1:]))
+                lineno += 1
+            elif not raw.startswith("-"):
+                lineno += 1
+    return added
+
+
+def _is_silent_return_value(node: ast.expr | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant) and node.value in _SILENT_CONSTANTS:
+        return True
+    if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.Tuple)) and not (
+        getattr(node, "elts", None) or getattr(node, "keys", None)
+    ):
+        return True
+    return False
+
+
+def _handler_calls_logger_or_raises(handler: ast.ExceptHandler) -> bool:
+    for sub in ast.walk(handler):
+        if isinstance(sub, ast.Raise):
+            return True
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if name in {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}:
+                return True
+    return False
+
+
+def _check_python_silent_fallbacks(repo: Path, rel_path: str, added_linenos: set[int]) -> list[str]:
+    full = repo / rel_path
+    if not full.is_file():
+        return []
+    try:
+        tree = ast.parse(full.read_text(encoding="utf-8"), filename=rel_path)
+    except (SyntaxError, UnicodeDecodeError):
+        return []
+
+    findings: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        if node.lineno not in added_linenos:
+            continue
+        # Flag only bare `except:` or broad `except Exception:`
+        is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in {"Exception", "BaseException"})
+        if not is_broad or _handler_calls_logger_or_raises(node):
+            continue
+        for stmt in node.body:
+            if isinstance(stmt, ast.Return) and _is_silent_return_value(stmt.value):
+                findings.append(
+                    f"[SILENT_FALLBACK] {rel_path}:{node.lineno}: broad except block silently returns an empty/zero default.\n"
+                    "  Remediation: catch the narrow expected exception, log structured context, or let the error propagate "
+                    "per the surrounding contract rather than inventing a silent fallback."
+                )
+                break
+    return findings
+
+
+def _check_bend_parity(repo: Path, touched_paths: set[str]) -> list[str]:
+    bend_touched = [p for p in touched_paths if p.endswith(".bend") or (p.endswith(".mjs") and "bend" in p)]
+    if not bend_touched:
+        return []
+    bend_bin = shutil.which("bend") or str(Path.home() / ".bend" / "bin" / "bend")
+    if not Path(bend_bin).is_file():
+        return [
+            f"[BEND_DRIFT] {', '.join(sorted(bend_touched))}: Bend files changed, and bend binary was not found at {bend_bin}.\n"
+            "  Remediation: install Bend 2 (~/.bend/bin/bend) and run `bend PROOF.bend` + regenerate `.mjs`."
+        ]
+
+    findings: list[str] = []
+    env = {**os.environ, "BEND_NO_TELEMETRY": "1"}
+    for proof in sorted(repo.glob("**/PROOF.bend")):
+        if ".worktrees" in proof.parts or ".venv" in proof.parts or "node_modules" in proof.parts:
+            continue
+        res = subprocess.run([bend_bin, str(proof)], cwd=proof.parent, capture_output=True, text=True, env=env)
+        combined = f"{res.stdout}\n{res.stderr}"
+        if res.returncode != 0 or "ALL PROOFS CHECK" not in combined:
+            findings.append(
+                f"[BEND_DRIFT] {proof.relative_to(repo)}: `bend PROOF.bend` did not pass.\n"
+                f"  Output: {combined.strip()[:300]}\n"
+                "  Remediation: fix the model or proof in PROOF.bend without editing LAWS.bend."
+            )
+        for model in sorted(proof.parent.glob("*.bend")):
+            if model.name in {"LAWS.bend", "PROOF.bend"}:
+                continue
+            mjs = model.with_suffix(".mjs")
+            if not mjs.is_file():
+                continue
+            with tempfile.NamedTemporaryFile(suffix=".mjs", delete=False) as tf:
+                tmp_mjs = Path(tf.name)
+            try:
+                comp = subprocess.run([bend_bin, str(model), "-o", str(tmp_mjs)], cwd=proof.parent, capture_output=True, text=True, env=env)
+                if comp.returncode != 0 or tmp_mjs.read_bytes() != mjs.read_bytes():
+                    findings.append(
+                        f"[BEND_DRIFT] {mjs.relative_to(repo)}: compiled JS is out of sync with {model.relative_to(repo)}.\n"
+                        f"  Remediation: run `{bend_bin} {model.relative_to(repo)} -o {mjs.relative_to(repo)}` and commit the updated .mjs."
+                    )
+            finally:
+                tmp_mjs.unlink(missing_ok=True)
+    return findings
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="Fast pre-PR anti-slop and oracle integrity check.")
+    ap.add_argument("--base", help="Base git ref (default: auto-detect origin/main or origin/master)")
+    ap.add_argument("--allow-law-edits", action="store_true", default=os.environ.get("ALLOW_LAW_EDITS") == "1")
+    args = ap.parse_args(argv)
+
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0:
+        print("check-agent-diff: not inside a git repository", file=sys.stderr)
+        return 64
+    repo = Path(top.stdout.strip()).resolve()
+    base = _resolve_base(repo, args.base)
+
+    changed_names = set(_git(repo, "diff", "--name-only", base).stdout.splitlines())
+    untracked = set(_git(repo, "ls-files", "--others", "--exclude-standard").stdout.splitlines())
+    all_touched = {p for p in (changed_names | untracked) if p.strip()}
+
+    diff_text = _git(repo, "diff", "-U0", base).stdout
+    added_by_file = _parse_added_lines(diff_text)
+    for u in sorted(untracked):
+        uf = repo / u
+        if uf.is_file():
+            try:
+                lines = uf.read_text(encoding="utf-8").splitlines()
+                added_by_file[u] = [(idx + 1, ln) for idx, ln in enumerate(lines)]
+            except UnicodeDecodeError:
+                pass
+
+    findings: list[str] = []
+
+    if not args.allow_law_edits:
+        for p in sorted(all_touched):
+            if _LAW_RE.search(p):
+                findings.append(
+                    f"[LAW_EDIT] {p}: law file modified without human override.\n"
+                    "  Remediation: put agent-authored candidate laws in tests/law_drafts/ and ask the user to promote them."
+                )
+
+    for rel_path, lines in sorted(added_by_file.items()):
+        # Skip scanning check-agent-diff itself or markdown docs
+        if rel_path.endswith((".md", "check-agent-diff", "test-check-agent-diff.sh", "check_laws_integrity.py")):
+            continue
+        for lineno, content in lines:
+            for code, pat, remediation in _SKIP_PATTERNS:
+                if code == "SNAPSHOT_ECHO" and not _TEST_FILE_RE.search(rel_path):
+                    continue
+                if pat.search(content):
+                    findings.append(
+                        f"[{code}] {rel_path}:{lineno}: `{content.strip()}`\n"
+                        f"  Remediation: {remediation}"
+                    )
+
+        if rel_path.endswith(".py") and not _TEST_FILE_RE.search(rel_path):
+            added_linenos = {ln for ln, _ in lines}
+            findings.extend(_check_python_silent_fallbacks(repo, rel_path, added_linenos))
+
+    findings.extend(_check_bend_parity(repo, all_touched))
+
+    if findings:
+        print(f"check-agent-diff: {len(findings)} violation(s) found against base {base[:8]}:\n", file=sys.stderr)
+        for item in findings:
+            print(item, file=sys.stderr)
+        return 1
+
+    print(f"check-agent-diff: clean ({len(all_touched)} touched file(s) checked against {base[:8]}).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
