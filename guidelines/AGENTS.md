@@ -24,6 +24,7 @@ Don't default to Python. Before starting a new project, tool or significant comp
 - Data pipelines, ETL, data science, ML training and inference: Python.
 - Quick automation: Python or Bash; move to Go if it grows or needs distributing.
 - Systems and embedded: Rust or C. Mobile: Swift, Kotlin, or React Native / Flutter for cross-platform.
+- Proven reference models and even arithmetic-heavy parallel kernels: Bend 2. Use it to write a pure integer model, prove its laws (`law` + `def`), compile it to JS or C, and property-test the production code against it; or to build an even parallel kernel called from the host language. Never use Bend for branchy search, floats, strings, HTTP/JSON, I/O-bound work, or as a service's main language. Recheck proofs with `bend <file>.bend --check-only` whenever the model changes.
 
 Python is right only when the value comes from Python-only libraries, the script is a throwaway, or the codebase is already Python.
 
@@ -51,9 +52,18 @@ Don't wait to be caught. Default to the simplest fix that matches how the user t
 
 - Match the surrounding code's formatting, method contracts, persistence, transaction and error-handling patterns. Keep payment and data fixes narrow. Explain any necessary deviation with concrete evidence before implementing it.
 - Reviews and debugging stay inside the task's scope. Act on regressions the change introduces, defects in its new code, and what the task asks for. A gap the base branch already has goes in one short "noted, out of scope" list, with no fix and no extra digging unless asked. Label every finding **regression** or **pre-existing**.
-- New features and logic need thorough tests. A test counts only if it fails without the change. When the same agent wrote the code and its tests, check that before trusting a green run. Mechanical changes (type widening, version bumps) get tests only where the compiler can't catch a regression.
+- New features and logic need thorough tests. A test counts only if it fails without the change; verify mechanically with `prove-red-green -- <test-cmd>` and run `check-agent-diff` before review or push. Never weaken, skip, or rewrite assertions to force a green run. Mechanical changes (type widening, version bumps) get tests only where the compiler can't catch a regression.
 - Fix the hard fails the plan requires. Polish, nits and optional tests go to the backlog, not new rounds of fixes. The backlog is the repo's GitHub issues, filed with the `file-issue` skill.
 - Before treating code as someone else's, check its git log and CODEOWNERS. When you find a bug in code you don't own, report it to its owners; don't patch it in place.
+
+## Property laws
+
+Laws are property-based tests under `tests/laws/` (and any `LAWS.bend`) that I own and agents cannot edit; `protect-laws.sh` blocks agent writes to them across Claude Code, Codex, and Cursor.
+
+- **New projects:** set up `tests/laws/` in the first PR using the repo's property-test library (Hypothesis for Python, fast-check for TS, `pgregory.net/rapid` for Go) and draft one law for the riskiest pure function.
+- **Existing repos:** when a change touches pure logic with real stakes (money, IDs, dates, planning or accounting), propose laws for it.
+- Write candidate laws in `tests/law_drafts/`; I review and move them into `tests/laws/`. Never work around the hook. If a law blocks a change, stop and ask, naming which law and why.
+- Draft plain-English claims from the spec *before* reading `src/` (spec-blinded first) so a fresh implementation bug isn't echoed as a law. Use stateful laws (`RuleBasedStateMachine`, `modelRun`, `rapid.StateMachine`) over a small key pool when risk lives in caches, retries, or out-of-order events.
 
 ## Evidence and status
 
@@ -76,10 +86,17 @@ Don't wait to be caught. Default to the simplest fix that matches how the user t
 
 ## Models and effort
 
-- Set the effort on every delegate and subagent you start. Defaults differ by model, and GPT Sol's is `low`.
+- Discover models dynamically instead of hardcoding IDs. In T3 Code, call `orchestrator_capabilities` (and `search` whenever `omittedModels > 0`) and pass each provider's exact effort option key (`effort` on Claude, `reasoningEffort` on Codex, `reasoning_effort` on Cursor, `thought_level` on Antigravity). Defaults differ by model, and GPT Sol's is `low`.
 - Codex implementation jobs start at `medium`: GPT Terra for mechanical tasks (renames, type widening, version bumps, code that follows an existing pattern), GPT Sol for anything with real logic. When a job's tests fail or review finds a blocker, re-run that task on Sol at `high`. Don't raise effort before something has failed.
+- High-TTFT specialists (like Gemini 4 Carbon) are for deep one-shot lifts (256K–1M long-context sweeps, hard root-cause, security analysis, PDF/audio/video inputs): batch tool calls in parallel turns, default to `medium`, and keep scheduled tasks, fast multi-turn triage, live browser/modal loops, and lock-holding steps on fast-turn models instead.
 - Delegates for status checks, research and general questions run at `medium`.
 - In Claude Code, send read-only searches (finding code, reading logs, sweeping a directory) to the `Explore` subagent with `model: haiku`. A subagent that has to judge code gets Sonnet at `medium`.
+
+## Desktop and browser routing
+
+- Prefer tool tiers in order: dedicated MCP or CLI first, browser tool second, native desktop computer use third, and atomic `osascript` only as a last resort when no structured tool reaches the app.
+- For already-signed-in browser sessions, default to a Playwright extension bridge connected to the open Chrome profile (zero per-session Allow popups). Keep isolated Playwright for clean-slate QA, viewport emulation, headless runs, and parallel background agents.
+- Bundle any time-sensitive GUI guard (idle check + active-window check + action) into one atomic shell command rather than splitting it across turns.
 
 ## Multi-model review
 
@@ -110,7 +127,7 @@ Don't wait to be caught. Default to the simplest fix that matches how the user t
 
 - `~/dev` holds git repos and a few fixed folders. Never create loose files there.
 - Notes, plans, investigations and drafts for a project go in that project's `notes/` folder (git-excluded). Name them `<topic>-<what>-<YYYY-MM-DD>.md` and file them right away.
-- Knowledge that outlives one project (a lesson, a decision and its reason, a how-to) goes in `~/dev/kb`, one markdown file per topic, listed in its README. Read the README there before researching something I may have already worked out.
+- Knowledge that outlives one project (a lesson, a decision and its reason, a how-to) goes in `~/dev/field-notes`, one markdown file per topic, listed in its README. Read the README there before researching something I may have already worked out.
 - Throwaway output goes in the session scratchpad. Prune clones, builds and large outputs as each task finishes.
 - Credentials go in `~/.secrets/` (dir 700, files 600), never in a repo.
 

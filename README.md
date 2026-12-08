@@ -1,8 +1,9 @@
 # alex-skills
 
-These are the agent skills and engineering guidelines I use every day in Claude
-Code and Codex. Some of the skills use [T3 Code](https://github.com/pingdotgg/t3code)
-features when they're available and fall back to native tools when they aren't.
+These are the agent skills, hooks, CLI helpers, and engineering guidelines I use
+every day in Claude Code, Codex, and Cursor. Some of the skills use
+[T3 Code](https://github.com/pingdotgg/t3code) features when they're available
+and fall back to native tools when they aren't.
 
 It started as a fork of [tstack](https://github.com/t3dotgg/tstack). My checkout
 lives at `~/Dev/alex-skills`.
@@ -29,6 +30,10 @@ lives at `~/Dev/alex-skills`.
 | `voice-rewrite` | "de-AI this" | Rewrites a draft so it stops reading like AI, or so it sounds like me with `/as-alex`. |
 | `handoff` | "handoff" | Starts a new T3 Code thread with a handoff capsule, or writes the capsule to a file for another tool. |
 | `fan-out` | "fan out" | Splits a plan or a list of fixes across parallel subagents in one session, one worktree and one self-contained brief each. Add "full send" or "full stop" and this session takes each task's PR to merged or ready. |
+| `stakeholder-redteam` | "red-team this for review/standup" | Stress-tests any PR, ticket, RFC, or demo against skeptical reviewer archetypes, triages each doubt into `FIX` / `DEFEND` / `ALIGN`, and builds a 30-second spoken opener plus an optional Q&A cheat sheet. |
+| `tech-deep-dive` | "deep dive on <repo/tool>" | Researches a GitHub repo, tool, framework, or protocol from primary sources (shallow-cloning source, auditing security, telemetry, benchmarks, and pricing), checks fit against local context, and optionally opens a sanitized `field-notes` PR. |
+| `topic-deep-dive` | "deep dive on <topic>" | General-topic sibling of `tech-deep-dive` (science, psychology, health, finance, policy, management): composes `/deep-research` for parallel primary-source tracks, audits evidence quality and effect sizes, and optionally opens a `field-notes` PR. |
+| `mine-sendbacks` | "mine chats for skills" | Mines local Claude Code, Codex, and T3 Code transcripts via `mine-sendbacks` for recurring human corrections, clusters by root cause, and triages into minimal rules, deterministic guards, or skills. |
 | `leaving-pr-comments` | (automatic) | Formats comments an agent posts on my behalf. |
 
 Some skills call others:
@@ -45,6 +50,7 @@ Some skills call others:
   prove in parallel while the parent session runs `sol-loop`, `file-pr`,
   `babysit-pr` and merges).
 - `qa-tester` can use `council` to review its test plan.
+- `topic-deep-dive` delegates parallel multi-source literature gathering to `/deep-research` when installed.
 
 `brainstorming` and `writing-plans` started as trimmed versions of the
 [superpowers](https://github.com/obra/superpowers) skills with the same names.
@@ -63,12 +69,13 @@ toward a skill and its copies of these two competed with mine.
 ## How it's wired up on my machines
 
 Nothing gets copied over. Everything links back to this repo so a `git pull`
-updates both harnesses at once. [`install.sh`](install.sh) does all of the
-linking below in one go. Run it again after adding a skill or changing the
-guidelines.
+updates Claude Code, Codex, and Cursor at once. [`install.sh`](install.sh) does
+all of the linking below in one go. Run it again after adding a skill or
+changing the guidelines.
 
-**Skills** are symlinked one folder at a time into both harnesses. Skills that
-only live on one machine sit next to them as normal folders.
+**Skills** are symlinked one folder at a time into `~/.claude/skills` and
+`~/.codex/skills` (Cursor auto-discovers `~/.claude/skills`). Skills that only
+live on one machine sit next to them as normal folders.
 
 ```bash
 cd ~/Dev/alex-skills
@@ -97,7 +104,6 @@ guidelines, they win.
 
 ## Git
 ## Cloudflare
-## AI Council
 ```
 
 **Codex rules.** Codex can't import files so `~/.codex/AGENTS.md` gets built
@@ -117,12 +123,12 @@ check. Other hook types in `.git/hooks` won't run while it's set, and a repo
 that sets its own `core.hooksPath` (husky does) skips the guard.
 
 **Secrets guard.** [`claude-hooks/protect-secrets.sh`](claude-hooks/protect-secrets.sh)
-is a Claude Code `PreToolUse` hook. It blocks reads and edits of `.env` files
-(the `.env.example` kind are fine), anything in `~/.secrets/` or a `secrets/`
-folder, and plain force pushes. It checks Bash commands as well as the file
-tools, because a deny rule like `Read(./.env)` doesn't stop `cat .env`.
-`install.sh` links it to `~/.claude/hooks/`. It needs `jq`, and it only runs
-once `~/.claude/settings.json` has this:
+is a cross-harness `PreToolUse` / `preToolUse` hook for Claude Code, Codex, and
+Cursor. It blocks reads and edits of `.env` files (the `.env.example` kind are
+fine), anything in `~/.secrets/` or a `secrets/` folder, and plain force pushes
+across file tools, `apply_patch`, and shell commands. `install.sh` links it to
+`~/.claude/hooks/`. It needs `jq`, and it runs in Claude Code once
+`~/.claude/settings.json` has this:
 
 ```json
 "hooks": {
@@ -135,18 +141,22 @@ once `~/.claude/settings.json` has this:
 }
 ```
 
-The Bash check matches on the command text, so it also stops harmless commands
-that only mention those names, like `cp .env.example .env`. Run those yourself.
+Use [`bin/with-secret`](bin/with-secret) (`with-secret NAME -- cmd`) when a
+command needs a key from `~/.secrets/env` without exposing the file or printing
+the value. Table tests live in `claude-hooks/test-protect-secrets.sh`.
 
 **Laws guard.** [`claude-hooks/protect-laws.sh`](claude-hooks/protect-laws.sh)
-is a second `PreToolUse` hook. It keeps agents from editing the property tests
-they are checked against: anything under a repo's `tests/laws/` folder. File
-tools are blocked outright. Bash commands that mention `tests/laws` are blocked
-when they redirect into it or edit, move, delete or restore files; reading and
-running the laws is fine. To change a law with Claude, start that session with
-`ALLOW_LAW_EDITS=1`; an agent can't set it from its own shell. `install.sh` links
-it next to the secrets guard, and it runs once its command sits beside the
-secrets guard's in the same `hooks` list:
+plus [`claude-hooks/protect-laws-bash.py`](claude-hooks/protect-laws-bash.py)
+keep agents from editing the property tests they are checked against (`tests/laws/`
+and `LAWS.bend`) as well as live hook and harness configs (`~/.claude/hooks/`,
+`~/.claude/settings*.json`, `~/.codex/hooks.json`, `~/.codex/config.toml`,
+`~/.cursor/hooks*`, and this repo's `claude-hooks/` and `hooks/`). File tools
+and `apply_patch` are blocked outright; shell commands are parsed so reading and
+running laws is fine while writes, redirects, inline scripts, and destructive
+git commands block. To change a law yourself, start that session with
+`ALLOW_LAW_EDITS=1`; an agent can't set it from its own shell. `install.sh`
+links both files to `~/.claude/hooks/`, and Claude Code runs the guard once its
+command sits beside the secrets guard:
 
 ```json
 "hooks": [
@@ -155,15 +165,40 @@ secrets guard's in the same `hooks` list:
 ]
 ```
 
-Codex runs the same script. [`codex-hooks/hooks.json`](codex-hooks/hooks.json)
-registers it for Codex's `Bash` and `apply_patch` tools, and `install.sh` links
-it to `~/.codex/hooks.json`. Codex skips a hook until you trust it, and skips it
-again whenever its definition changes, so after installing or changing it run
-`codex`, open `/hooks` and trust it. Until then Codex jobs can edit the laws,
-so review any diff that touches `tests/laws/`.
+Codex runs both guards via [`codex-hooks/hooks.json`](codex-hooks/hooks.json)
+(linked to `~/.codex/hooks.json` by `install.sh`). Codex skips a hook until you
+trust it, and skips it again whenever its definition changes, so after
+installing or changing it run `codex`, open `/hooks` and trust it.
 
-The test cases are in `claude-hooks/protect-laws.test.sh`; run it with the
-script's path as its argument.
+Cursor runs both guards via [`cursor-hooks/hooks.json`](cursor-hooks/hooks.json).
+`install.sh` links it to `~/.cursor/hooks.json` if that file doesn't already
+exist (otherwise merge the two `preToolUse` entries into your existing file).
+
+Table tests live in `claude-hooks/protect-laws.test.sh`; run it with
+`sh claude-hooks/protect-laws.test.sh`.
+
+**CLI helpers (`bin/`).** `install.sh` links these into `~/.local/bin/`:
+
+- [`bin/prove-red-green`](bin/prove-red-green): temporarily reverts changed
+  production files to `<base>` while keeping tests at their current state,
+  requires the test command to fail (red), restores exact bytes, and requires it
+  to pass (green). Self-test: `sh bin/test-prove-red-green.sh`.
+- [`bin/check-agent-diff`](bin/check-agent-diff): fast (<1s) pre-PR gate that
+  catches unauthorized `tests/laws/` or `LAWS.bend` edits, added test-skipping
+  or lint-disable markers, snapshot echo assertions, silent broad Python
+  `except` fallbacks, and Bend `.mjs` / `PROOF.bend` drift. Self-test:
+  `sh bin/test-check-agent-diff.sh`.
+- [`bin/mine-sendbacks`](bin/mine-sendbacks): zero-dependency Python CLI that
+  extracts human follow-up corrections from local Claude Code, Codex, and T3
+  Code (`statev2.sqlite`, read-only) logs with secret redaction and bounded
+  output. Self-test: `sh bin/test-mine-sendbacks.sh`.
+- [`bin/rea-sandbox`](bin/rea-sandbox): runs pinned `rea-agents` one-off CLI
+  inspections inside an ephemeral `--network=none --read-only --cap-drop=ALL`
+  Docker/OrbStack container with secret-path refusals. Self-test:
+  `sh bin/test-rea-sandbox.sh`.
+- [`bin/with-secret`](bin/with-secret): injects named keys from `~/.secrets/env`
+  into a command's environment and redacts their values from stdout and stderr.
+  Self-test: `sh bin/test-with-secret.sh`.
 
 **Voice profile.** `/as-alex` needs `~/.claude/voice-profile.md`. It holds real
 messages, so it stays out of this repo. `~/.codex/voice-profile.md` is a
@@ -177,9 +212,12 @@ on a branch that's the version both harnesses run until I switch back.
 ## What the skills need
 
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
-- `python3` for `babysit-pr`'s `pr-wait` script and
-  `engineering-investigation`'s report validator. `pr-wait` runs on macOS and
-  Linux, not Windows.
+- `python3` for `babysit-pr`'s `pr-wait` script, `protect-laws-bash.py`,
+  `bin/` verification/mining helpers, and `engineering-investigation`'s report
+  validator. `pr-wait` runs on macOS and Linux, not Windows.
+- `jq` for `protect-secrets.sh` and `protect-laws.sh`, and `perl` for
+  `with-secret` output redaction.
+- Docker or OrbStack if you use `bin/rea-sandbox`.
 - `council`, `sol-loop` and `design-critique` need subagents on other
   providers' models. T3 Code does this with `delegate_task`. Otherwise you
   need a harness that can run those models.
