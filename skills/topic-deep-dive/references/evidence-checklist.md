@@ -1,38 +1,45 @@
 # Evidence Quality & Skepticism Audit Checklist
 
-Run these checks across the gathered Phase 1 research notes before drawing conclusions or writing recommendations.
+Run these checks over the Phase 1 structured notes before drawing conclusions or writing recommendations.
 
-## 1. Evidence Hierarchy & Publication Status
+## 1. Three Axes, Recorded Separately
 
-- Classify every load-bearing claim by tier:
-  1. **Meta-analyses / systematic reviews of RCTs** (note `k`, `N`, heterogeneity `I^2`, and publication-bias checks).
-  2. **Pre-registered randomized controlled trials (RCTs)** (note control arm, blinding/attrition, and delayed vs. immediate test).
-  3. **Quasi-experiments, longitudinal cohorts, and observational field data** (note selection bias and confounders).
-  4. **Cross-sectional surveys and self-reports** (flag introspection/recall bias; never treat perception as causal outcome).
-  5. **Preprints, working papers, simulations, and company reports** (label explicitly as non-peer-reviewed and check for independent critiques or reanalyses).
-  6. **Popular summaries, blogs, and expert opinions** (trace back to the primary source or downgrade to unverified).
-- Never blend peer-reviewed RCTs, un-peer-reviewed preprints, and simulation claims into one undifferentiated paragraph.
+Record all three for every load-bearing study. They are independent: a peer-reviewed paper can be a weak cross-sectional survey, and a preprint can be a strong preregistered RCT. Never collapse them into one ladder.
+
+1. **Publication status:** peer-reviewed | preprint | working paper | industry/vendor report | retracted/corrected | popular/unreviewed.
+2. **Study design:** meta-analysis of RCTs | preregistered RCT | RCT | quasi-experiment / longitudinal cohort | cross-sectional / survey | simulation / benchmark | qualitative / case study.
+3. **Source provenance:** primary full-text read | primary abstract-only | secondary relay.
+
+Rules:
+
+- A secondary relay (blog, news piece, aggregator, ResearchGate mirror) is never written up as primary. Either open the primary and upgrade the record, or keep the downgrade visible.
+- Abstract-only reads cannot support claims about methods, subgroups, or exact numbers.
+- For meta-analyses note `k`, `N`, heterogeneity (`I^2`, prediction interval), and publication-bias checks. For RCTs note control arm, blinding, attrition, and test timing.
+- For retracted or corrected work, quote the reason from the official notice, not from a secondary summary.
 
 ## 2. Effect-Size & Denominator Hygiene
 
-- **Control-group strength:** compare effects against passive/no-activity controls vs. active best-practice controls (huge lab effects often shrink sharply against realistic active controls).
-- **Lab-to-field shrinkage:** distinguish 20-minute lab tasks and immediate recall from multi-week field outcomes and delayed transfer.
-- **Outcome vs. proxy:** check whether the metric measures durable competence/health/financial outcomes or an immediate proxy (assisted task performance, self-rated satisfaction, short-term fluency).
-- **Heterogeneity & outliers:** check `I^2`, prediction intervals, and whether a pooled average hides opposite effects across subgroups.
-- **Viral claim verification:** when a headline number circulates widely (e.g., "47% drop", "2x faster"), verify the exact number in the primary paper's methods/results table and check published critiques.
+- **Estimand:** state whether a number is a between-arm difference (treatment vs control) or a within-arm change (pre vs post in one group). Never present a within-arm gain as a treatment effect.
+- **No mixed units:** do not put `g`, `d`, `r`, odds ratios, and percent changes side by side without labels. Convert only when the source gives what you need; otherwise report each in its own units.
+- **Comparator, endpoint, follow-up:** keep all three attached to every effect size. Passive/no-activity controls inflate effects compared with active best-practice controls.
+- **Lab-to-field shrinkage:** separate short lab tasks and immediate recall from multi-week field outcomes and delayed transfer.
+- **Outcome vs proxy:** durable competence, health, or financial outcomes vs immediate proxies (assisted performance, satisfaction, short-term fluency).
+- **Heterogeneity:** check whether a pooled average hides opposite effects across subgroups.
+- **Viral numbers:** find the exact figure in the primary paper's results table and check published critiques before repeating it.
+- **Absence claims:** "zero RCTs" or "no replication" must name the date and the databases and queries searched. Without that, write "none found in <searches> on <YYYY-MM-DD>".
 
 ## 3. Moderators & Boundary Conditions
 
-- Explicitly ask: **"Under what conditions does this effect weaken, vanish, or reverse?"**
-- Check key moderators: baseline expertise / prior state, dose / timing / frequency, feedback presence, domain/task structure, adherence / voluntary uptake, and implementation fidelity.
-- Distinguish **ordinal interactions** (helps Group A more than Group B) from **crossover interactions** (helps Group A and actively harms Group B).
+- Ask: under what conditions does this effect weaken, vanish, or reverse?
+- Check baseline expertise, dose and timing, feedback presence, task or domain structure, adherence and voluntary uptake, and implementation fidelity.
+- Separate ordinal interactions (helps group A more than B) from crossover interactions (helps A, harms B).
 
 ## 4. Consensus, Active Debate & Debunked Myths
 
-- Separate **replicated consensus**, **genuinely contested areas** (cite both camps fairly), and **debunked myths** (explain *why* the myth feels intuitively true so the underlying real signal isn't lost).
-- Check psychometric and measurement validity for any test, quiz, or diagnostic tool (internal consistency, test-retest stability, construct validity, predictive validity).
+- Separate replicated consensus, contested areas (state both camps fairly), and debunked myths (say why the myth feels true so the real signal underneath is kept).
+- For any test, quiz, or diagnostic, check reliability (internal consistency, test-retest) and validity (construct, predictive).
 
 ## 5. Incentives, Funding & Open Gaps
 
-- Note vendor-funded evaluations, developer-maintained benchmarks, or lack of independent head-to-head controls.
-- Record paywalled data, missing longitudinal trials, or understudied populations honestly under **Open gaps** instead of extrapolating silently.
+- Note vendor-funded evaluations, developer-maintained benchmarks, and missing independent head-to-head comparisons.
+- Log paywalled data, missing long-term trials, and understudied populations under **Open gaps** instead of extrapolating.

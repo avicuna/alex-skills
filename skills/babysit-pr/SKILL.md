@@ -95,6 +95,10 @@ reply to a Macroscope finding. Its findings cite them.
 CodeRabbit is advisory. Treat its findings like any other finding, but never
 wait for it and never hold a merge for it.
 
+Cap automated fix and re-review cycles at three per PR. If real findings
+keep returning in the same area, stop and revisit the design with the user.
+A round limit never counts as approval.
+
 If a review bot leaves feedback you believe is not worth addressing, reply with
 a written reason and resolve the comment. Use the `leaving-pr-comments` skill
 for every comment posted on the user's behalf.

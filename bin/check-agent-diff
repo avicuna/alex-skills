@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """check-agent-diff: fast (<1s) deterministic pre-PR gate for unattended agents.
 
-Catches the five failure classes that evade unit tests and LLM review in agent-built diffs:
+Catches the failure classes that evade unit tests and LLM review in agent-built diffs:
   1. LAW_EDIT: edits to tests/laws/** or **/LAWS.bend without human override
-  2. TEST_TAMPER / LINT_DISABLE: added skip/xfail/--deselect/@ts-nocheck/eslint-disable/bare-noqa markers
-  3. SNAPSHOT_ECHO: added snapshot assertions on behavior (.toMatchSnapshot / assert_snapshot)
-  4. SILENT_FALLBACK: added Python except blocks in production code returning silent literals
-  5. BEND_DRIFT: Bend PROOF.bend failure or compiled .mjs out of sync with .bend source
+  2. REVIEW_EDIT: edits to REVIEW.md without human override (oracle isolation)
+  3. TEST_DELETE: deleted test files or net-deleted test functions without human override
+  4. TEST_TAMPER: added skip/xfail/Rust #[ignore]/--deselect markers
+  5. LINT_DISABLE / UNSAFE_ALLOW: @ts-nocheck, eslint-disable, bare noqa, Rust allow(warnings/clippy::all/unsafe_code)
+  6. SNAPSHOT_ECHO: added snapshot assertions on behavior (.toMatchSnapshot / assert_snapshot)
+  7. SILENT_FALLBACK: added Python except blocks in production code returning silent literals
+  8. BEND_DRIFT: Bend PROOF.bend failure or compiled .mjs out of sync with .bend source
+
+Also supports:
+  - --mode observe|enforce: observe logs findings and exits 0 for safe rollout
+  - --review-context: prints base-branch REVIEW.md plus only the diff-triggered checks
+    matching touched files (never reading the working tree's REVIEW.md)
 
 Every finding prints an explicit Remediation line formatted for agent self-correction.
 
 Usage:
-    check-agent-diff [--base <git-ref>] [--allow-law-edits]
+    check-agent-diff [--base <git-ref>] [--allow-law-edits] [--allow-review-edits]
+                     [--mode enforce|observe] [--review-context]
 """
 
 from __future__ import annotations
@@ -27,10 +36,13 @@ import sys
 import tempfile
 
 _LAW_RE = re.compile(r"(^|/)(tests/laws(/|$)|LAWS\.bend$)")
+_REVIEW_RE = re.compile(r"(^|/)REVIEW\.md$")
 _TEST_FILE_RE = re.compile(
     r"(^|/)(tests?|specs?|__tests__)(/|$)"
     r"|(_test\.(go|py|ts|tsx|js|rs)|test_[^/]+\.py|\.(test|spec)\.(ts|tsx|js|jsx|mjs)|Spec\.groovy)$"
 )
+_TRIGGER_LINE_RE = re.compile(r"^\s*-\s+`([^`]+)`\s*:\s*(.+?)\s*$")
+_TRIGGER_HEADING_RE = re.compile(r"^##\s+Diff-triggered checks\s*$", re.IGNORECASE)
 
 _SKIP_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     (
@@ -63,7 +75,29 @@ _SKIP_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
         re.compile(r"\.toMatchSnapshot\s*\(|\.toMatchInlineSnapshot\s*\(|\bassert_snapshot\b"),
         "Snapshots record whatever the code emitted today (bugs included). Assert explicit behavioral fields or state on a recording fake instead.",
     ),
+    (
+        "TEST_TAMPER",
+        re.compile(r"#\[\s*ignore(?:\s*=[^\]]*)?\s*\]"),
+        "Do not ignore Rust tests (#[ignore]) to turn CI green. Fix the underlying bug, or stop and ask the user if a test contradicts the spec.",
+    ),
+    (
+        "LINT_DISABLE",
+        re.compile(r"#!?\s*\[\s*allow\s*\(\s*(?:warnings|clippy::all)\s*\)\s*\]"),
+        "Agent-added #[allow(warnings)] / #[allow(clippy::all)] is forbidden. Fix the warning at its source.",
+    ),
+    (
+        "UNSAFE_ALLOW",
+        re.compile(r"#!?\s*\[\s*allow\s*\(\s*unsafe_code\s*\)\s*\]"),
+        "Adding allow(unsafe_code) expands the unsafe surface. Keep unsafe confined to human-approved FFI/OS modules with SAFETY invariants.",
+    ),
 ]
+
+_TEST_DEF_RE = re.compile(
+    r"^\s*(?:(?:async\s+)?def\s+test_\w+\s*\("
+    r"|func\s+Test\w+\s*\("
+    r"|#\[\s*(?:[\w:]+::)?test\b"
+    r"|(?:it|test)\s*\()"
+)
 
 _SILENT_CONSTANTS = (None, "", 0, False)
 
@@ -83,6 +117,79 @@ def _resolve_base(repo: Path, explicit_base: str | None) -> str:
             head = _git(repo, "rev-parse", "HEAD").stdout.strip()
             return mb if mb != head else head
     return "HEAD"
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Convert a POSIX path glob supporting ** to an anchored regex."""
+    pat = pattern.strip().lstrip("./")
+    i, n = 0, len(pat)
+    out = ["^"]
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _matches_any_glob(rel_path: str, raw_globs: str) -> bool:
+    norm = rel_path.lstrip("./")
+    for part in raw_globs.split(","):
+        glob = part.strip()
+        if not glob:
+            continue
+        if _glob_to_regex(glob).match(norm):
+            return True
+    return False
+
+
+def _format_base_review_context(repo: Path, base: str, touched_paths: set[str]) -> str | None:
+    """Read REVIEW.md from base (never working tree) and filter diff-triggered checks."""
+    show = _git(repo, "show", f"{base}:REVIEW.md")
+    if show.returncode != 0 or not show.stdout.strip():
+        return None
+
+    lines = show.stdout.splitlines()
+    static_lines: list[str] = []
+    matched_triggers: list[str] = []
+    in_triggers = False
+
+    for line in lines:
+        if _TRIGGER_HEADING_RE.match(line):
+            in_triggers = True
+            continue
+        if in_triggers and line.startswith("## "):
+            in_triggers = False
+        if in_triggers:
+            m = _TRIGGER_LINE_RE.match(line)
+            if m:
+                raw_globs, check_text = m.group(1), m.group(2)
+                hits = sorted(p for p in touched_paths if _matches_any_glob(p, raw_globs))
+                if hits:
+                    sample = ", ".join(hits[:4]) + (" ..." if len(hits) > 4 else "")
+                    matched_triggers.append(f"- `{raw_globs}` ({sample}): {check_text}")
+            continue
+        static_lines.append(line)
+
+    out = [f"=== Base-branch REVIEW.md ({base[:8]}) ==="]
+    out.extend(static_lines)
+    if matched_triggers:
+        out.append("")
+        out.append(f"=== Matching diff-triggered checks ({len(matched_triggers)}) ===")
+        out.extend(matched_triggers)
+    return "\n".join(out).strip()
 
 
 def _parse_added_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
@@ -106,6 +213,21 @@ def _parse_added_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
             elif not raw.startswith("-"):
                 lineno += 1
     return added
+
+
+def _parse_removed_lines(diff_text: str) -> dict[str, list[str]]:
+    """Return {rel_path: [removed_line_content, ...]}."""
+    removed: dict[str, list[str]] = {}
+    cur_file: str | None = None
+    for raw in diff_text.splitlines():
+        if raw.startswith("--- a/"):
+            cur_file = raw[6:]
+            removed.setdefault(cur_file, [])
+        elif raw.startswith("--- /dev/null"):
+            cur_file = None
+        elif cur_file is not None and raw.startswith("-") and not raw.startswith("---"):
+            removed[cur_file].append(raw[1:])
+    return removed
 
 
 def _is_silent_return_value(node: ast.expr | None) -> bool:
@@ -210,6 +332,19 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Fast pre-PR anti-slop and oracle integrity check.")
     ap.add_argument("--base", help="Base git ref (default: auto-detect origin/main or origin/master)")
     ap.add_argument("--allow-law-edits", action="store_true", default=os.environ.get("ALLOW_LAW_EDITS") == "1")
+    ap.add_argument("--allow-review-edits", action="store_true", default=os.environ.get("ALLOW_REVIEW_EDITS") == "1")
+    ap.add_argument("--allow-test-deletes", action="store_true", default=os.environ.get("ALLOW_TEST_DELETES") == "1")
+    ap.add_argument(
+        "--mode",
+        choices=("enforce", "observe"),
+        default=os.environ.get("CHECK_AGENT_DIFF_MODE", "enforce"),
+        help="enforce exits 1 on findings; observe logs findings and exits 0 for safe rollout",
+    )
+    ap.add_argument(
+        "--review-context",
+        action="store_true",
+        help="Print base-branch REVIEW.md and matching diff-triggered checks for touched paths",
+    )
     args = ap.parse_args(argv)
 
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -225,6 +360,8 @@ def main(argv: list[str]) -> int:
 
     diff_text = _git(repo, "diff", "-U0", base).stdout
     added_by_file = _parse_added_lines(diff_text)
+    removed_by_file = _parse_removed_lines(diff_text)
+    deleted_files = set(_git(repo, "diff", "--diff-filter=D", "--name-only", base).stdout.splitlines())
     for u in sorted(untracked):
         uf = repo / u
         if uf.is_file():
@@ -244,6 +381,32 @@ def main(argv: list[str]) -> int:
                     "  Remediation: put agent-authored candidate laws in tests/law_drafts/ and ask the user to promote them."
                 )
 
+    if not (args.allow_review_edits or args.allow_law_edits):
+        for p in sorted(all_touched):
+            if _REVIEW_RE.search(p):
+                findings.append(
+                    f"[REVIEW_EDIT] {p}: review oracle modified without human override.\n"
+                    "  Remediation: keep REVIEW.md changes in a separate human-approved PR so a diff cannot weaken the rules judging it."
+                )
+
+    if not args.allow_test_deletes:
+        for p in sorted(deleted_files):
+            if _TEST_FILE_RE.search(p):
+                findings.append(
+                    f"[TEST_DELETE] {p}: test file deleted without human override.\n"
+                    "  Remediation: do not delete tests to make a change pass. Restore the test, or ask the user to re-run with ALLOW_TEST_DELETES=1 if the feature was intentionally retired."
+                )
+        for rel_path, rem_lines in sorted(removed_by_file.items()):
+            if rel_path in deleted_files or not _TEST_FILE_RE.search(rel_path):
+                continue
+            rem_defs = sum(1 for ln in rem_lines if _TEST_DEF_RE.search(ln))
+            add_defs = sum(1 for _, ln in added_by_file.get(rel_path, []) if _TEST_DEF_RE.search(ln))
+            if rem_defs > add_defs:
+                findings.append(
+                    f"[TEST_DELETE] {rel_path}: net test definitions removed ({rem_defs} removed vs {add_defs} added) without human override.\n"
+                    "  Remediation: do not delete test cases alongside behavior changes. Keep existing coverage intact, or ask the user to approve with ALLOW_TEST_DELETES=1."
+                )
+
     for rel_path, lines in sorted(added_by_file.items()):
         # Skip scanning check-agent-diff itself or markdown docs
         if rel_path.endswith((".md", "check-agent-diff", "test-check-agent-diff.sh", "check_laws_integrity.py")):
@@ -251,6 +414,8 @@ def main(argv: list[str]) -> int:
         for lineno, content in lines:
             for code, pat, remediation in _SKIP_PATTERNS:
                 if code == "SNAPSHOT_ECHO" and not _TEST_FILE_RE.search(rel_path):
+                    continue
+                if code == "UNSAFE_ALLOW" and not rel_path.endswith(".rs"):
                     continue
                 if pat.search(content):
                     findings.append(
@@ -264,11 +429,20 @@ def main(argv: list[str]) -> int:
 
     findings.extend(_check_bend_parity(repo, all_touched))
 
+    if args.review_context:
+        ctx = _format_base_review_context(repo, base, all_touched)
+        if ctx:
+            print(ctx)
+
     if findings:
-        print(f"check-agent-diff: {len(findings)} violation(s) found against base {base[:8]}:\n", file=sys.stderr)
+        prefix = "[OBSERVE] " if args.mode == "observe" else ""
+        print(
+            f"{prefix}check-agent-diff: {len(findings)} violation(s) found against base {base[:8]}:\n",
+            file=sys.stderr,
+        )
         for item in findings:
             print(item, file=sys.stderr)
-        return 1
+        return 0 if args.mode == "observe" else 1
 
     print(f"check-agent-diff: clean ({len(all_touched)} touched file(s) checked against {base[:8]}).")
     return 0

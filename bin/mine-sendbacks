@@ -7,13 +7,14 @@ continuations, task notifications, skill injections, and automated/delegated pro
 secret-shaped strings, and prints a bounded summary for skill/rule triage.
 
 Usage:
+    mine-sendbacks --weekly [--days 14]  # fixed topic labels and counts only
     mine-sendbacks [--days 14] [--project SUBSTR] [--limit 40] [--all-followups] [--json]
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 import datetime as dt
 import glob
@@ -25,6 +26,7 @@ import sqlite3
 import sys
 
 UTC = dt.timezone.utc
+_RECORD_ERRORS = (ValueError, TypeError, AttributeError, OverflowError, RecursionError)
 
 # Prefixes marking non-human or system-injected user payloads observed in real JSONL logs.
 _AUTOMATED_PREFIXES = (
@@ -155,13 +157,14 @@ def clip(text: str, max_chars: int) -> str:
     return one_line[: max_chars - 3].rstrip() + "..."
 
 
-def parse_ts(value: str | None, fallback_epoch: float) -> dt.datetime:
+def parse_ts(value: str | None, fallback_epoch: float, *, strict: bool = False) -> dt.datetime:
     if value:
         try:
             parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
             return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
         except ValueError:
-            pass
+            if strict:
+                raise
     return dt.datetime.fromtimestamp(fallback_epoch, tz=UTC)
 
 
@@ -194,22 +197,41 @@ def _extract_claude_assistant_text(content: object) -> str:
     return ""
 
 
+def weekly_files(root: Path, issues: Counter, *, codex: bool):
+    # glob silently hides unreadable directories. Count those gaps for unattended runs.
+    def skipped(_):
+        issues["unreadable"] += 1
+
+    for current, dirs, files in os.walk(root, onerror=skipped):
+        if not codex and Path(current) == root:
+            continue
+        if not codex:
+            dirs.clear()
+        for name in files:
+            if name.endswith(".jsonl") and (not codex or name.startswith("rollout-")):
+                yield os.path.join(current, name)
+
+
 def scan_claude(
     claude_dir: Path,
     since: dt.datetime,
     all_followups: bool,
     project_filter: str | None,
+    issues: Counter | None = None,
 ) -> tuple[int, int, list[SendbackItem]]:
     items: list[SendbackItem] = []
     sessions_scanned = 0
     human_turns_total = 0
 
     pattern = str(claude_dir / "*" / "*.jsonl")
-    for path_str in glob.glob(pattern):
+    paths = glob.glob(pattern) if issues is None else weekly_files(claude_dir, issues, codex=False)
+    for path_str in paths:
         path = Path(path_str)
         try:
             mtime = path.stat().st_mtime
         except OSError:
+            if issues is not None:
+                issues["unreadable"] += 1
             continue
         if mtime < since.timestamp():
             continue
@@ -224,44 +246,50 @@ def scan_claude(
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
+            if issues is not None:
+                issues["unreadable"] += 1
             continue
         with fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict) or obj.get("isSidechain"):
-                    continue
+                    if not isinstance(obj, dict) or obj.get("isSidechain"):
+                        continue
 
-                rec_type = obj.get("type")
-                if rec_type == "assistant":
-                    txt = _extract_claude_assistant_text(obj.get("message", {}).get("content"))
-                    if txt.strip():
-                        last_assistant = txt
-                        seen_assistant = True
-                    continue
+                    rec_type = obj.get("type")
+                    if rec_type == "assistant":
+                        txt = _extract_claude_assistant_text(obj.get("message", {}).get("content"))
+                        if txt.strip():
+                            last_assistant = txt
+                            seen_assistant = True
+                        continue
 
-                if rec_type != "user":
-                    continue
-                if obj.get("isMeta") or obj.get("promptSource") == "system":
-                    continue
-                if obj.get("turnOrigin") == "task_notification":
-                    continue
+                    if rec_type != "user":
+                        continue
+                    if obj.get("isMeta") or obj.get("promptSource") == "system":
+                        continue
+                    if obj.get("turnOrigin") == "task_notification":
+                        continue
 
-                raw = _extract_claude_text(obj.get("message", {}).get("content"))
-                if raw is None:
-                    continue
-                cleaned = clean_user_text(raw)
-                if is_automated_prompt(cleaned):
-                    continue
+                    raw = _extract_claude_text(obj.get("message", {}).get("content"))
+                    if raw is None:
+                        continue
+                    cleaned = clean_user_text(raw)
+                    if is_automated_prompt(cleaned):
+                        continue
 
-                ts = parse_ts(obj.get("timestamp"), mtime)
+                    ts = parse_ts(obj.get("timestamp"), mtime, strict=issues is not None)
+                    project = project_name_from_cwd(obj.get("cwd"), fallback_proj)
+                except _RECORD_ERRORS as exc:
+                    if issues is not None:
+                        issues["malformed"] += 1
+                    elif not isinstance(exc, json.JSONDecodeError):
+                        raise
+                    continue
                 if ts < since:
                     human_turn += 1
                     continue
 
-                project = project_name_from_cwd(obj.get("cwd"), fallback_proj)
                 if project_filter and project_filter.lower() not in project.lower():
                     human_turn += 1
                     continue
@@ -275,7 +303,7 @@ def scan_claude(
                                 ts=ts.strftime("%Y-%m-%d %H:%M"),
                                 harness="claude",
                                 project=project,
-                                session_id=session_id[:8],
+                                session_id=session_id if issues is not None else session_id[:8],
                                 human_turn=human_turn,
                                 cues=cues if cues else ["followup"],
                                 user_text=clip(scrub_secrets(cleaned), 240),
@@ -305,23 +333,27 @@ def scan_codex(
     since: dt.datetime,
     all_followups: bool,
     project_filter: str | None,
+    issues: Counter | None = None,
 ) -> tuple[int, int, list[SendbackItem]]:
     items: list[SendbackItem] = []
     sessions_scanned = 0
     human_turns_total = 0
 
     pattern = str(codex_dir / "**" / "rollout-*.jsonl")
-    for path_str in glob.glob(pattern, recursive=True):
+    paths = glob.glob(pattern, recursive=True) if issues is None else weekly_files(codex_dir, issues, codex=True)
+    for path_str in paths:
         path = Path(path_str)
         try:
             mtime = path.stat().st_mtime
         except OSError:
+            if issues is not None:
+                issues["unreadable"] += 1
             continue
         if mtime < since.timestamp():
             continue
 
         sessions_scanned += 1
-        session_id = path.stem[-12:]
+        session_id = path.stem if issues is not None else path.stem[-12:]
         project = "codex"
         last_assistant = ""
         human_turn = 0
@@ -332,54 +364,60 @@ def scan_codex(
         try:
             fh = path.open(encoding="utf-8", errors="replace")
         except OSError:
+            if issues is not None:
+                issues["unreadable"] += 1
             continue
         with fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
+                    if not isinstance(obj, dict):
+                        continue
 
-                rec_type = obj.get("type")
-                payload = obj.get("payload")
-                if not isinstance(payload, dict):
-                    continue
+                    rec_type = obj.get("type")
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict):
+                        continue
 
-                if rec_type == "session_meta":
-                    project = project_name_from_cwd(payload.get("cwd"), project)
-                    continue
+                    if rec_type == "session_meta":
+                        project = project_name_from_cwd(payload.get("cwd"), project)
+                        continue
 
-                if rec_type == "event_msg" and payload.get("type") == "agent_message":
-                    msg = str(payload.get("message", ""))
-                    if msg.strip():
-                        last_assistant = msg
-                        seen_assistant = True
-                    continue
+                    if rec_type == "event_msg" and payload.get("type") == "agent_message":
+                        msg = str(payload.get("message", ""))
+                        if msg.strip():
+                            last_assistant = msg
+                            seen_assistant = True
+                        continue
 
-                if rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
-                    msg = _extract_codex_text(payload.get("content"))
-                    if msg.strip():
-                        last_assistant = msg
-                        seen_assistant = True
-                    continue
+                    if rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
+                        msg = _extract_codex_text(payload.get("content"))
+                        if msg.strip():
+                            last_assistant = msg
+                            seen_assistant = True
+                        continue
 
-                raw_user: str | None = None
-                if rec_type == "event_msg" and payload.get("type") == "user_message":
-                    raw_user = str(payload.get("message", ""))
-                elif rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
-                    raw_user = _extract_codex_text(payload.get("content"))
+                    raw_user: str | None = None
+                    if rec_type == "event_msg" and payload.get("type") == "user_message":
+                        raw_user = str(payload.get("message", ""))
+                    elif rec_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+                        raw_user = _extract_codex_text(payload.get("content"))
 
-                if raw_user is None:
-                    continue
+                    if raw_user is None:
+                        continue
 
-                cleaned = clean_user_text(raw_user)
-                if is_automated_prompt(cleaned) or cleaned == last_seen_user:
+                    cleaned = clean_user_text(raw_user)
+                    if is_automated_prompt(cleaned) or cleaned == last_seen_user:
+                        continue
+
+                    ts = parse_ts(obj.get("timestamp"), mtime, strict=issues is not None)
+                except _RECORD_ERRORS as exc:
+                    if issues is not None:
+                        issues["malformed"] += 1
+                    elif not isinstance(exc, json.JSONDecodeError):
+                        raise
                     continue
                 last_seen_user = cleaned
-
-                ts = parse_ts(obj.get("timestamp"), mtime)
                 if ts < since:
                     human_turn += 1
                     continue
@@ -413,6 +451,7 @@ def scan_t3(
     since: dt.datetime,
     all_followups: bool,
     project_filter: str | None,
+    issues: Counter | None = None,
 ) -> tuple[int, int, list[SendbackItem]]:
     """Read top-level human T3 Code threads from statev2.sqlite (strictly read-only)."""
     items: list[SendbackItem] = []
@@ -422,6 +461,8 @@ def scan_t3(
     try:
         con = sqlite3.connect(f"file:{t3_db}?mode=ro", uri=True, timeout=2.0)
     except sqlite3.Error:
+        if issues is not None:
+            raise
         return 0, 0, items
 
     since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -450,6 +491,8 @@ def scan_t3(
             (since_iso,),
         ).fetchall()
     except sqlite3.Error:
+        if issues is not None:
+            raise
         return 0, 0, items
     finally:
         con.close()
@@ -471,8 +514,12 @@ def scan_t3(
                     loaded = json.loads(pj)
                     if isinstance(loaded, dict):
                         payload = loaded
-                except json.JSONDecodeError:
-                    payload = {}
+                except _RECORD_ERRORS as exc:
+                    if issues is not None:
+                        issues["malformed"] += 1
+                        continue
+                    if not isinstance(exc, json.JSONDecodeError):
+                        raise
 
             text = str(payload.get("text") or search_text or "")
             if role == "assistant":
@@ -494,7 +541,13 @@ def scan_t3(
             if is_automated_prompt(cleaned):
                 continue
 
-            ts = parse_ts(created_at, since.timestamp())
+            try:
+                ts = parse_ts(created_at, since.timestamp(), strict=issues is not None)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                if issues is None:
+                    raise
+                issues["malformed"] += 1
+                continue
             if ts < since:
                 human_turn += 1
                 continue
@@ -511,7 +564,7 @@ def scan_t3(
                             ts=ts.strftime("%Y-%m-%d %H:%M"),
                             harness=f"t3/{prov}",
                             project=proj,
-                            session_id=thread_id[:8],
+                            session_id=thread_id if issues is not None else thread_id[:8],
                             human_turn=human_turn,
                             cues=cues if cues else ["followup"],
                             user_text=clip(scrub_secrets(cleaned), 240),
@@ -523,12 +576,85 @@ def scan_t3(
     return len(threads_seen), human_turns_total, items
 
 
+# Only these public topic names can cross the weekly history boundary.
+_TOPICS = {
+    "testing": r"\b(?:tests?|testing|regressions?|fixtures?|coverage|assertions?)\b",
+    "evidence": r"\b(?:evidence|sources?|citations?|verify|verified|proof|prove|assumptions?)\b",
+    "scope": r"\b(?:scope|unrelated|read.only|overengineer\w*|simplify|smaller diff)\b",
+    "permissions": r"\b(?:permissions?|approvals?|authori[sz]\w*|push|publish|send|deploy)\b",
+    "tool-selection": r"\b(?:mcp|cli|browser|tools?|skills?|plugins?)\b",
+    "output-format": r"\b(?:verbose|shorter|format|formatting|concise|markdown|tone)\b",
+    "model-routing": r"\b(?:models?|reasoning|tokens?|latency|pricing|budget)\b",
+    "task-completion": r"\b(?:forgot|skipped|unfinished|finish|missing|missed|incomplete)\b",
+}
+
+
+def weekly_report(args, since):
+    coverage = {}
+    items = []
+    for app, scanner, location in (("claude", scan_claude, args.claude_dir),
+                                   ("codex", scan_codex, args.codex_dir),
+                                   ("t3", scan_t3, args.t3_db)):
+        path = Path(location).expanduser()
+        issues = Counter()
+        try:
+            path.stat()
+            if not (path.is_file() if app == "t3" else path.is_dir()) or not os.access(path, os.R_OK):
+                raise OSError
+            sessions, turns, matches = scanner(path, since, False, args.project, issues)
+        except FileNotFoundError:
+            coverage[app] = {"status": "missing"}
+            continue
+        except (OSError, sqlite3.Error):
+            # Never forward paths, database content or the offending record.
+            coverage[app] = {"status": "error"}
+            continue
+        coverage[app] = {"status": "partial" if issues else "ok" if turns else "empty",
+                         "sessions": sessions, "turns": turns, "matches": len(matches),
+                         "issues": dict(issues)}
+        items.extend(matches)
+
+    # Match copies across apps only. One conversation can have several corrections,
+    # so resolve its session once before counting any topics.
+    groups = {}
+    observed = defaultdict(list)
+    mirrors = 0
+    for item in sorted(items, key=lambda x: x.ts):
+        app = item.harness.split("/")[0]
+        session = (app, item.session_id)
+        group = groups.setdefault(session, {app: session})
+        at = dt.datetime.fromisoformat(item.ts)
+        key = " ".join(re.findall(r"\w+", item.user_text.lower().removeprefix("[quote] ")))
+        if key:
+            for other, time in reversed(observed[key]):
+                if at - time > dt.timedelta(minutes=2):
+                    break
+                # Never let one mirror collapse two sessions from the same app.
+                if group.keys().isdisjoint(groups[other]):
+                    group.update(groups[other])
+                    for member in group.values():
+                        groups[member] = group
+                    mirrors += 1
+                    break
+            observed[key].append((session, at))
+
+    topics = defaultdict(set)
+    for item in items:
+        session = (item.harness.split("/")[0], item.session_id)
+        for topic, pattern in _TOPICS.items():
+            if re.search(pattern, item.user_text, re.I):
+                topics[topic].add(min(groups[session].values()))
+    return {"since_utc": since.isoformat(), "coverage": coverage, "mirrors": mirrors,
+            "topics": {key: {"sessions": len(value)} for key, value in topics.items() if len(value) >= 2}}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mine human send-backs from Claude Code, Codex, and T3 Code logs.")
     parser.add_argument("--days", type=int, default=14, help="Lookback window in days (default: 14)")
     parser.add_argument("--project", help="Case-insensitive project name substring filter")
     parser.add_argument("--limit", type=int, default=40, help="Max send-back items to output (default: 40)")
     parser.add_argument("--all-followups", action="store_true", help="Include all human follow-up turns, not just cue matches")
+    parser.add_argument("--weekly", action="store_true", help="Emit aggregate-only JSON across all matches")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON for agent consumption")
     parser.add_argument("--claude-dir", default="~/.claude/projects", help="Claude projects log directory")
     parser.add_argument("--codex-dir", default="~/.codex/sessions", help="Codex sessions log directory")
@@ -540,6 +666,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     since = dt.datetime.now(tz=UTC) - dt.timedelta(days=args.days)
+    if args.weekly:
+        print(json.dumps(weekly_report(args, since), sort_keys=True))
+        return 0
+
     c_sessions, c_turns, c_items = scan_claude(
         Path(os.path.expanduser(args.claude_dir)), since, args.all_followups, args.project
     )

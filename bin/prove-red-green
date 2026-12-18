@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """prove-red-green: deterministic red->green test proof without losing working-tree state.
 
-Temporarily reverts changed production files to <base> while keeping test files at their
-current state, requires the test command to FAIL (red, non-vacuous), restores production
-files byte-for-byte, and requires the test command to PASS (green, exit 0).
+Two modes:
+  1. Diff mode (default): temporarily reverts changed production files to <base> while keeping
+     test files at their current state, requires the test command to FAIL (red, non-vacuous),
+     restores production files byte-for-byte, and requires the test command to PASS (green, exit 0).
+  2. Sabotage sweep (--sabotage <manifest.json>): plants each fault from a JSON manifest
+     (array of {name, file, find, replace, cmd?}) one at a time, requires the test command to
+     pass clean first and fail on each planted fault, and restores exact bytes via finally.
 
 Usage:
     prove-red-green [--base <git-ref>] [--prod-path <rel-path>...] [--test-path <rel-path>...] -- <cmd> [args...]
+    prove-red-green --sabotage <manifest.json> [-- <default-cmd> [args...]]
 
 Examples:
     prove-red-green -- uv run --no-sync pytest tests/test_blocks.py -k test_budget -q
     prove-red-green --base origin/main -- go test ./internal/config -run TestParse
+    prove-red-green --sabotage tests/sabotage.json
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -69,16 +76,15 @@ def _blob_at(repo: Path, rev: str, rel_path: str) -> tuple[bool, int, bytes]:
     return True, mode, data
 
 
-def _parse_argv(argv: list[str]) -> tuple[str | None, set[str], set[str], list[str]]:
-    if "--" not in argv:
-        print("usage: prove-red-green [--base REF] [--prod-path P] [--test-path P] -- <test-cmd> [args...]", file=sys.stderr)
-        sys.exit(64)
-    sep = argv.index("--")
-    opts, cmd = argv[:sep], argv[sep + 1 :]
-    if not cmd:
-        print("prove-red-green: missing test command after --", file=sys.stderr)
-        sys.exit(64)
+def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, set[str], set[str], list[str]]:
+    if "--" in argv:
+        sep = argv.index("--")
+        opts, cmd = argv[:sep], argv[sep + 1 :]
+    else:
+        opts, cmd = argv, []
+
     base: str | None = None
+    sabotage_manifest: str | None = None
     prod_overrides: set[str] = set()
     test_overrides: set[str] = set()
     i = 0
@@ -86,6 +92,9 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, set[str], set[str], list[s
         a = opts[i]
         if a == "--base" and i + 1 < len(opts):
             base = opts[i + 1]
+            i += 2
+        elif a == "--sabotage" and i + 1 < len(opts):
+            sabotage_manifest = opts[i + 1]
             i += 2
         elif a == "--prod-path" and i + 1 < len(opts):
             prod_overrides.add(opts[i + 1])
@@ -96,16 +105,133 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, set[str], set[str], list[s
         else:
             print(f"prove-red-green: unknown option: {a}", file=sys.stderr)
             sys.exit(64)
-    return base, prod_overrides, test_overrides, cmd
+
+    if sabotage_manifest is None and not cmd:
+        print(
+            "usage: prove-red-green [--base REF] [--prod-path P] [--test-path P] -- <test-cmd> [args...]\n"
+            "       prove-red-green --sabotage <manifest.json> [-- <default-cmd> [args...]]",
+            file=sys.stderr,
+        )
+        sys.exit(64)
+    return base, sabotage_manifest, prod_overrides, test_overrides, cmd
+
+
+def _run_sabotage_sweep(repo: Path, manifest_arg: str, default_cmd: list[str]) -> int:
+    manifest_path = Path(manifest_arg)
+    if not manifest_path.is_absolute():
+        manifest_path = (Path.cwd() / manifest_path).resolve()
+    if not manifest_path.is_file():
+        print(f"prove-red-green: sabotage manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+    try:
+        entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"prove-red-green: failed to parse sabotage manifest: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(entries, list) or not entries:
+        print("prove-red-green: sabotage manifest must be a non-empty JSON array", file=sys.stderr)
+        return 2
+
+    # Validate all entries up front before touching any file.
+    parsed: list[tuple[str, Path, str, str, list[str]]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            print(f"prove-red-green: sabotage entry #{idx} must be an object", file=sys.stderr)
+            return 2
+        name = entry.get("name")
+        rel_file = entry.get("file")
+        find = entry.get("find")
+        replace = entry.get("replace")
+        cmd = entry.get("cmd") or default_cmd
+        if (
+            not isinstance(name, str) or not name.strip()
+            or not isinstance(rel_file, str) or not rel_file.strip()
+            or not isinstance(find, str) or not find
+            or not isinstance(replace, str) or replace == find
+            or not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd)
+        ):
+            print(f"prove-red-green: invalid sabotage entry #{idx} ({name!r})", file=sys.stderr)
+            return 2
+        target = (repo / rel_file).resolve()
+        try:
+            target.relative_to(repo)
+        except ValueError:
+            print(f"prove-red-green: sabotage file escapes repo root: {rel_file}", file=sys.stderr)
+            return 2
+        if not target.is_file():
+            print(f"prove-red-green: sabotage target missing: {rel_file}", file=sys.stderr)
+            return 2
+        text = target.read_text(encoding="utf-8")
+        count = text.count(find)
+        if count != 1:
+            print(
+                f"prove-red-green: sabotage entry '{name}' expected 1 match for `find` in {rel_file}, found {count}.",
+                file=sys.stderr,
+            )
+            return 2
+        parsed.append((name, target, find, replace, cmd))
+
+    # Run clean baseline once per distinct test command.
+    checked_baselines: set[tuple[str, ...]] = set()
+    for name, _, _, _, cmd in parsed:
+        key = tuple(cmd)
+        if key in checked_baselines:
+            continue
+        res = subprocess.run(cmd)
+        if res.returncode != 0:
+            print(
+                f"SABOTAGE BASELINE FAIL: clean test command failed (exit {res.returncode}) before planting '{name}'.",
+                file=sys.stderr,
+            )
+            return 1
+        checked_baselines.add(key)
+
+    survived: list[str] = []
+    invalid: list[str] = []
+    for name, target, find, replace, cmd in parsed:
+        st = target.lstat()
+        orig_mode = st.st_mode & 0o777
+        orig_bytes = target.read_bytes()
+        try:
+            orig_text = orig_bytes.decode("utf-8")
+            mutated = orig_text.replace(find, replace, 1)
+            target.write_bytes(mutated.encode("utf-8"))
+            os.chmod(target, orig_mode)
+            res = subprocess.run(cmd)
+        finally:
+            target.write_bytes(orig_bytes)
+            os.chmod(target, orig_mode)
+
+        if res.returncode == 0:
+            print(
+                f"SABOTAGE SURVIVED: '{name}' — test command passed (exit 0) with planted fault in {target.relative_to(repo)}.",
+                file=sys.stderr,
+            )
+            survived.append(name)
+        elif res.returncode in _INVALID_RED_EXIT_CODES:
+            print(
+                f"SABOTAGE INVALID: '{name}' — exited {res.returncode} (runner/collection error, not a test catch).",
+                file=sys.stderr,
+            )
+            invalid.append(name)
+        else:
+            print(f"[prove-red-green] CAUGHT: '{name}' (exit {res.returncode})")
+
+    if survived or invalid:
+        return 1
+    print(f"PROVED SABOTAGE: {len(parsed)}/{len(parsed)} planted fault(s) caught.")
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    explicit_base, prod_overrides, test_overrides, cmd = _parse_argv(argv)
+    explicit_base, sabotage_manifest, prod_overrides, test_overrides, cmd = _parse_argv(argv)
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0:
         print("prove-red-green: current directory is not inside a git repository", file=sys.stderr)
         return 64
     repo = Path(top.stdout.strip()).resolve()
+    if sabotage_manifest is not None:
+        return _run_sabotage_sweep(repo, sabotage_manifest, cmd)
     base_sha = _resolve_base(repo, explicit_base)
     base_short = base_sha[:8]
 

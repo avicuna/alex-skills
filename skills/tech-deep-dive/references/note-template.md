@@ -1,22 +1,22 @@
-# Field Note Template & Sanitization Gate
+# Tech Field Note Template
 
-Use this structure when writing `~/dev/field-notes/<area>/<topic>-<YYYY-MM-DD>.md`.
+Use this structure for `field-notes/<area>/<topic>-<YYYY-MM-DD>.md`. Drop sections that have nothing real to say.
 
 ## Markdown Template
 
 ```markdown
-# <Topic>: <concise subtitle covering what it is>
+# <Topic>: <short subtitle saying what it is>
 
-Researched <YYYY-MM-DD> from [owner/repo](https://github.com/owner/repo) at commit `<sha>` (<license>), GitHub metadata/issues/releases, official specs/docs, and third-party analyses. All versions, code findings, benchmark figures, and prices below reflect what was observed on <YYYY-MM-DD>; packages were inspected in source rather than installed or executed locally *(or state exactly what was run)*.
+Researched <YYYY-MM-DD> from [owner/repo](https://<forge>/owner/repo) at commit `<sha>` (<license>), forge metadata/issues/releases, official specs/docs, and third-party analyses. Versions, code findings, benchmark figures, and prices reflect what was observed on <YYYY-MM-DD>. Depth: source-only *(or state exactly what ran, and where)*. History boundary: `--depth 50` *(or how license/history was checked)*.
 
-## Disambiguation *(include whenever name collisions exist)*
+## Disambiguation *(when names collide)*
 
 | Project | Maintainer | Site / Repo | License | What it is |
 | --- | --- | --- | --- | --- |
 
 ## Origin, team, licensing and pricing
 
-## Core architecture & key engineering decisions
+## Core architecture and key engineering decisions
 
 ## Ecosystem, package parity and platform coverage
 
@@ -24,30 +24,34 @@ Researched <YYYY-MM-DD> from [owner/repo](https://github.com/owner/repo) at comm
 
 ## Competitive comparison
 
-## Source audit: security, telemetry and open bugs (<YYYY-MM-DD>)
+## Claim-by-claim verification *(for talks, videos, or vendor launches)*
 
-## Fit assessment and setup recommendations (<YYYY-MM-DD>)
+| Claim (quote + timestamp) | Claim date | Evidence checked | Evidence date | Result |
+| --- | --- | --- | --- | --- |
 
-Evaluated against personal projects, homelab hardware, and a locked-down enterprise engineering setup (corporate SSO, outbound proxy, internal LLM gateway, read-only BI/warehouse queries, internal HTML hub, and deterministic agent workflows).
+Result is one of: holds, partly holds, does not hold, unverifiable as of <YYYY-MM-DD>.
 
-### Personal setups
-### Locked-down enterprise engineering setup
-- Strong fits
-- Required enterprise hardening checklist
-- Patterns worth borrowing without adopting
-- Where to skip
+## Source audit: security, telemetry, maintenance and open bugs (<YYYY-MM-DD>)
+
+## Fit assessment (<YYYY-MM-DD>)
+
+### Personal setups *(only where a real fit or constraint exists)*
+### Enterprise setup *(only where a real fit or constraint exists)*
+### Patterns worth borrowing without adopting
+### Where to skip
 
 ## Practical verdict
+
+**<Adopt now | Prototype with guardrails | Steal pattern only | Watch | Skip>.** One or two sentences on why, citing the claims above.
+
+Would change if: <concrete release, fix, benchmark, or license change>.
 
 ## Sources
 ```
 
-## Pre-Commit Sanitization Gate (Mandatory for `field-notes`)
+Verdict lines carry no unsourced percentages or multipliers. Mark any estimate as an estimate.
 
-Run a quick check over the new/updated note and `README.md` before committing:
+## Before committing
 
-1. **Zero internal names or URLs:** no employer names, internal org/team names, internal hostnames/domains, internal repo paths, or ticket IDs.
-2. **Zero personal data or secrets:** no coworkers' names, emails, tokens, keys, account IDs, or private local paths containing usernames/secrets.
-3. **Index updated in the same commit:** one concise bullet line added under the right heading in `~/dev/field-notes/README.md`.
-4. **Provenance explicit:** date, commit SHA (when cloned), whether anything was executed locally, and guesses explicitly marked as guesses.
-5. **Clean prose:** no List A AI tells (em-dash spam, hype words like "delve/underscore/showcase/leverage/comprehensive/seamless/robust").
+Run the shared publish gate in [../../source-research/references/field-notes-publish.md](../../source-research/references/field-notes-publish.md).
+It runs `check-field-note <note.md>` plus the semantic identifying-combination check and the README index update.

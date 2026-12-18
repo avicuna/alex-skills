@@ -1,6 +1,6 @@
 ---
 name: full-send
-description: Trigger this if the user says 'full send'.
+description: "Use only for an explicit full send request to implement, review, merge and check deployment. A request to stop before merge does not grant this permission."
 ---
 
 # Full Send
@@ -31,26 +31,10 @@ The user grants you permission to:
 
 ## Model discovery and selection
 
-When delegating tasks or running review loops in T3 Code, never hardcode stale
-model IDs or assume the default short catalog has every newly shipped flagship:
-
-- Call `orchestrator_capabilities` once with no arguments, keeping enabled
-  providers (`canRunChildTask: true` and not disabled). Whenever
-  `omittedModels > 0`, run targeted `orchestrator_capabilities(search: ...)`
-  calls in parallel for relevant families (`claude`, `gpt`, `gemini`, `grok`,
-  `kimi`, `glm`, `deepseek`) so newly shipped models aren't missed.
-- Read each candidate's exact effort option schema (`reasoningEffort` on Codex,
-  `effort` on Claude, `reasoning_effort` on Cursor, `thought_level` on
-  Antigravity) and `contextWindow` option when exposed. Never copy an option key
-  from one model to another without checking its live entry.
-- Drop router aliases (`auto`, `default`), lightweight tiers (`nano`, `mini`,
-  `flash`, `haiku`), and any model blocked by user instructions or org policy.
-- Keep fast-turn models on the orchestrator and interactive browser/CI loops;
-  reserve high-TTFT specialists (like Gemini 4 Carbon) for one-shot deep
-  long-context, root-cause, security, or multimodal tasks.
-- If a chosen delegate fails fast on entitlement, org policy, invalid model ID,
-  or quota, substitute the next-best available model for that role once and note
-  it in the final report (for `sol-loop`, fall back only to the next-newest Sol).
+Use the model selection rules in [fan-out, step 5](../fan-out/SKILL.md#5-launch)
+for each delegated task. For `sol-loop`, consider only eligible Sol models.
+Respect named targets, account limits and data restrictions. If a target
+is unavailable, report the blocker and ask before switching.
 
 ## Testing permission
 
@@ -80,7 +64,7 @@ one appears.
    that could. If you are on the default branch, create a branch first.
 2. **Prove it.** Get proof for every change you made. See "Proof".
 3. **Get feedback.** Use the `sol-loop` skill to verify changes. If no route
-   runs Sol, use the `council` skill instead, and say so in the report. Ask the user if neither can run.
+   runs Sol, use `council` only with explicit approval. Otherwise stop before filing.
 4. **File the PR** with the `file-pr` skill. Rebase onto the latest default
    branch first. Add one short line to the description that says how you proved
    the change.
@@ -107,8 +91,10 @@ reproduction, a screenshot. Use the most direct proof the change allows:
 - Reproduce the original failure, apply the fix, then watch the same
   reproduction pass.
 - Run the checks that the repo's CI runs (typecheck, lint, tests) plus
-  `check-agent-diff --base <base>` (if installed) to catch test-skipping,
-  snapshot echo assertions, silent Python fallbacks, Bend drift, and law edits.
+  `check-agent-diff --base <base> --review-context` when installed, before
+  review and before pushing. Check deleted or skipped tests, unsafe opt-ins,
+  and unauthorized changes to laws or review rules. Give the reviewer the
+  base revision’s rules and the checks triggered by this diff.
 - Add one focused test that fails without the fix, when the behavior has none
   and the repo has a test setup. Verify it mechanically with
   `prove-red-green --base <base> -- <test-cmd>` when installed.
