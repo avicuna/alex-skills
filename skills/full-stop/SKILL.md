@@ -1,6 +1,6 @@
 ---
 name: full-stop
-description: Trigger this if the user says 'full stop' to request this workflow — the whole message, its own line, or a closing "Full stop." after a task. Not when it emphasizes a rule, like "Never touch prod. Full stop."
+description: "Implement and review a change, open the pull request and stop when it is ready for human merge. Requires an explicit full stop workflow request on its own or closing a task. Ignore full stop used for emphasis."
 ---
 
 # Full Stop

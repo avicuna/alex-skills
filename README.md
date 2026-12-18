@@ -32,14 +32,19 @@ lives at `~/Dev/alex-skills`.
 | `fan-out` | "fan out" | Splits a plan or a list of fixes across parallel subagents in one session, one worktree and one self-contained brief each. Add "full send" or "full stop" and this session takes each task's PR to merged or ready. |
 | `stakeholder-redteam` | "red-team this for review/standup" | Stress-tests any PR, ticket, RFC, or demo against skeptical reviewer archetypes, triages each doubt into `FIX` / `DEFEND` / `ALIGN`, and builds a 30-second spoken opener plus an optional Q&A cheat sheet. |
 | `tech-deep-dive` | "deep dive on <repo/tool>" | Researches a GitHub repo, tool, framework, or protocol from primary sources (shallow-cloning source, auditing security, telemetry, benchmarks, and pricing), checks fit against local context, and optionally opens a sanitized `field-notes` PR. |
-| `topic-deep-dive` | "deep dive on <topic>" | General-topic sibling of `tech-deep-dive` (science, psychology, health, finance, policy, management): composes `/deep-research` for parallel primary-source tracks, audits evidence quality and effect sizes, and optionally opens a `field-notes` PR. |
+| `topic-deep-dive` | "deep dive on <topic>" | Checks primary sources, study design and scope before drawing a conclusion. |
+| `source-research` | "research this across sources" | Collects evidence by question and checks the claims behind the verdict against the original sources. |
+| `youtube-rabbit-hole` | "go down a YouTube rabbit hole" | Surveys related videos, then hands timestamped claims to a research skill for verification. |
+| `anti-slop-motion` | "prepare a scroll video" | Plans motion and checks rendered output with local video tools. |
+| `repo-test-guide` | "how do I test this repo?" | Finds local commands, CI jobs and preview options before a change. |
+| `recording-to-skill` | "turn this walkthrough into a skill" | Converts a redacted local walkthrough into steps and acceptance checks. |
 | `mine-sendbacks` | "mine chats for skills" | Mines local Claude Code, Codex, and T3 Code transcripts via `mine-sendbacks` for recurring human corrections, clusters by root cause, and triages into minimal rules, deterministic guards, or skills. |
 | `leaving-pr-comments` | (automatic) | Formats comments an agent posts on my behalf. |
 
 Some skills call others:
 
-- `full-send` uses `sol-loop`, `file-pr` and `babysit-pr`, and falls back to
-  `council` when nothing can run Sol.
+- `full-send` uses `sol-loop`, `file-pr` and `babysit-pr`, and asks before
+  switching to `council` if Sol is unavailable.
 - `full-stop` uses `full-send`.
 - `mockups` uses `design-critique`.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr` and `leaving-pr-comments`.
@@ -50,12 +55,13 @@ Some skills call others:
   prove in parallel while the parent session runs `sol-loop`, `file-pr`,
   `babysit-pr` and merges).
 - `qa-tester` can use `council` to review its test plan.
-- `topic-deep-dive` delegates parallel multi-source literature gathering to `/deep-research` when installed.
+- Both deep dives use `source-research` for gathering, claim verification and optional publishing.
+- `youtube-rabbit-hole` pauses after the survey so you can pick which claims to check.
 
 `brainstorming` and `writing-plans` started as trimmed versions of the
 [superpowers](https://github.com/obra/superpowers) skills with the same names.
-I've turned the superpowers plugin off: its session hook pushed every turn
-toward a skill and its copies of these two competed with mine.
+If you also use the superpowers plugin, check which copy your client selects.
+Plugin settings, credentials and schedules stay local to each machine.
 
 ## Guidelines
 
@@ -90,6 +96,13 @@ ln -sfn "$PWD/commands/as-alex.md" ~/.claude/commands/as-alex.md
 
 `install.sh` runs this loop. If a skill is already there as a copied
 folder you'll need to delete it first since `ln` won't replace a real directory.
+
+**Cursor.** If `~/.cursor` exists, the installer links the [local plugin](cursor-plugin)
+under `~/.cursor/plugins/local/alex-global`. It points Cursor to the shared guidelines
+and provides `/as-alex`. Existing plugins at that path stay untouched. Check the
+plugin in Cursor after reloading. The installer leaves marketplace plugins alone.
+For reference, my optional plugins include Frontend Design and Superpowers in
+both clients, GitHub and Playwright in Claude Code, and Firecrawl in Codex.
 
 **Claude Code rules.** `~/.claude/CLAUDE.md` imports the guidelines, then adds
 the rules that are only mine:
@@ -182,16 +195,31 @@ Table tests live in `claude-hooks/protect-laws.test.sh`; run it with
 - [`bin/prove-red-green`](bin/prove-red-green): temporarily reverts changed
   production files to `<base>` while keeping tests at their current state,
   requires the test command to fail (red), restores exact bytes, and requires it
-  to pass (green). Self-test: `sh bin/test-prove-red-green.sh`.
+  to pass (green). Use `--sabotage manifest.json` to check that tests catch
+  each planted fault. Only use trusted manifests in a disposable checkout.
+  Self-test: `sh bin/test-prove-red-green.sh`.
 - [`bin/check-agent-diff`](bin/check-agent-diff): fast (<1s) pre-PR gate that
   catches unauthorized `tests/laws/` or `LAWS.bend` edits, added test-skipping
   or lint-disable markers, snapshot echo assertions, silent broad Python
-  `except` fallbacks, and Bend `.mjs` / `PROOF.bend` drift. Self-test:
+  `except` fallbacks, Bend drift, deleted tests, Rust suppressions and
+  `REVIEW.md` changes. `--review-context` reads rules from the base revision
+  and selects checks by changed path. Self-test:
   `sh bin/test-check-agent-diff.sh`.
 - [`bin/mine-sendbacks`](bin/mine-sendbacks): zero-dependency Python CLI that
   extracts human follow-up corrections from local Claude Code, Codex, and T3
   Code (`statev2.sqlite`, read-only) logs with secret redaction and bounded
   output. Self-test: `sh bin/test-mine-sendbacks.sh`.
+- [`bin/check-field-note`](bin/check-field-note) checks the note and README
+  entry before publishing. Set up a private `~/.config/field-notes/denylist.txt`
+  with one term per line. Include local ticket patterns such as
+  `re:\bDEMO-[0-9]+\b` to catch bare IDs. Use `--draft` while writing. Publication checks fail
+  if the list is missing or empty. Self-test: `sh bin/test-check-field-note.sh`.
+- [`bin/weekly-review-history`](bin/weekly-review-history) keeps public candidate
+  names, decisions and source coverage in `~/.local/state/weekly-ai-review/`.
+  Run `weekly-review-history show` before checking for changes. Record only
+  sources you checked, for example `weekly-review-history record --checked codex
+  cursor --decision example-tool:trial:evidence`. Use `--maintenance` for a
+  separate maintenance item. Self-test: `python3 bin/test-weekly-review.py`.
 - [`bin/rea-sandbox`](bin/rea-sandbox): runs pinned `rea-agents` one-off CLI
   inspections inside an ephemeral `--network=none --read-only --cap-drop=ALL`
   Docker/OrbStack container with secret-path refusals. Self-test:
@@ -199,6 +227,13 @@ Table tests live in `claude-hooks/protect-laws.test.sh`; run it with
 - [`bin/with-secret`](bin/with-secret): injects named keys from `~/.secrets/env`
   into a command's environment and redacts their values from stdout and stderr.
   Self-test: `sh bin/test-with-secret.sh`.
+
+**Weekly reviews.** Run `mine-sendbacks --weekly --days 14` for per-app coverage
+and fixed topic counts across at least two sessions. It groups likely copies
+across apps within two minutes. Treat those counts as leads. If coverage is
+partial, report the gap. Never substitute interactive mode, which includes
+excerpts. Propose at most one workflow trial and one maintenance change, each
+with a test, pass condition and rollback. Wait for approval before adoption.
 
 **Voice profile.** `/as-alex` needs `~/.claude/voice-profile.md`. It holds real
 messages, so it stays out of this repo. `~/.codex/voice-profile.md` is a
@@ -217,6 +252,13 @@ on a branch that's the version both harnesses run until I switch back.
   validator. `pr-wait` runs on macOS and Linux, not Windows.
 - `jq` for `protect-secrets.sh` and `protect-laws.sh`, and `perl` for
   `with-secret` output redaction.
+- `youtube-rabbit-hole` uses a separately installed `streamkeep` CLI with
+  YouTube search, `info` and `transcribe --no-whisper`, plus `jq`. Without that
+  CLI, use the deep dives directly on supplied transcripts.
+- `anti-slop-motion` uses `ffmpeg` and `ffprobe`. Run
+  `skills/anti-slop-motion/scripts/test_video_prep.sh` for a synthetic smoke test.
+- Structured Sol CLI reviews need schema support and jq 1.7 or newer. Test
+  with `sh skills/sol-loop/scripts/test-review.sh`. Other routes use text.
 - Docker or OrbStack if you use `bin/rea-sandbox`.
 - `council`, `sol-loop` and `design-critique` need subagents on other
   providers' models. T3 Code does this with `delegate_task`. Otherwise you

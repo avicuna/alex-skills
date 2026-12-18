@@ -15,12 +15,12 @@ This is the process behind the rules in `AGENTS.md` and which skill I use at eac
 
 ## Models and effort
 
-Higher effort pays off on hard, long coding work and barely moves research or questions. Running lower and re-running only the failures at a higher level keeps nearly the same pass rate for about half the cost, so effort goes up after something fails, not before.
+I compare available models on similar tasks and check access, cost, privacy and latency before picking one. A newer release needs evidence to replace a model that already works.
 
 - **My own sessions:** Opus at `high`. `xhigh` for a hard bug or an architecture question, `max` only for a single problem `high` already got wrong. Status checks, overviews and questions get `medium`. High-TTFT specialists (like Gemini 4 Carbon) are reserved for deep one-shot lifts (long-context sweeps, hard root-cause, security, media) with parallel-batched tool calls — never scheduled or fast multi-turn loops.
-- **Codex jobs:** `medium`, on Terra for mechanical tasks and Sol for logic. A failed test or a review blocker sends the task back to Sol at `high`.
+- **Codex jobs:** `medium`, with a model that has handled similar work. A failed test or review blocker can justify `high`.
 - **Reviews:** `sol-loop` runs round 1 at `high` and later rounds at `medium`. `council` and `design-critique` run at `high`.
-- **Searching:** Haiku through the `Explore` subagent. It costs about a fortieth of Opus per token, and finding things doesn't need judgment.
+- **Searching:** Haiku through the `Explore` subagent.
 
 ## Debugging
 

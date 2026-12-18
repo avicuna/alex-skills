@@ -86,8 +86,9 @@ Laws are property-based tests under `tests/laws/` (and any `LAWS.bend`) that I o
 
 ## Models and effort
 
-- Discover models dynamically instead of hardcoding IDs. In T3 Code, call `orchestrator_capabilities` (and `search` whenever `omittedModels > 0`) and pass each provider's exact effort option key (`effort` on Claude, `reasoningEffort` on Codex, `reasoning_effort` on Cursor, `thought_level` on Antigravity). Defaults differ by model, and GPT Sol's is `low`.
-- Codex implementation jobs start at `medium`: GPT Terra for mechanical tasks (renames, type widening, version bumps, code that follows an existing pattern), GPT Sol for anything with real logic. When a job's tests fail or review finds a blocker, re-run that task on Sol at `high`. Don't raise effort before something has failed.
+- Consider all eligible models across enabled providers, including smaller and older models. Honor requested targets, account limits, privacy and budget. Compare demonstrated results on similar work, cost per accepted result and latency. Use recency to break ties.
+- In T3 Code, use the live `orchestrator_capabilities` inventory within the host’s discovery limits. Report gaps. A catalog listing alone does not verify access. Pass model and effort together using the selected entry’s exact option keys. Ask before substituting a requested model or provider.
+- For routine implementation, start at `medium` and raise effort on a demonstrated failure or review blocker.
 - High-TTFT specialists (like Gemini 4 Carbon) are for deep one-shot lifts (256K–1M long-context sweeps, hard root-cause, security analysis, PDF/audio/video inputs): batch tool calls in parallel turns, default to `medium`, and keep scheduled tasks, fast multi-turn triage, live browser/modal loops, and lock-holding steps on fast-turn models instead.
 - Delegates for status checks, research and general questions run at `medium`.
 - In Claude Code, send read-only searches (finding code, reading logs, sweeping a directory) to the `Explore` subagent with `model: haiku`. A subagent that has to judge code gets Sonnet at `medium`.

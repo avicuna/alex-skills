@@ -26,8 +26,16 @@ if [ -d "$HOME/.cursor" ] && { [ ! -e "$HOME/.cursor/hooks.json" ] || [ -L "$HOM
   ln -sfn "$repo/cursor-hooks/hooks.json" "$HOME/.cursor/hooks.json"
 fi
 
+if [ -d "$HOME/.cursor" ]; then
+  plugin="$HOME/.cursor/plugins/local/alex-global"
+  if [ ! -e "$plugin" ] && [ ! -L "$plugin" ]; then
+    mkdir -p "$(dirname "$plugin")"
+    ln -s "$repo/cursor-plugin" "$plugin"
+  fi
+fi
+
 mkdir -p "$HOME/.local/bin"
-for b in bin/prove-red-green bin/check-agent-diff bin/mine-sendbacks bin/rea-sandbox bin/with-secret; do
+for b in bin/prove-red-green bin/check-agent-diff bin/mine-sendbacks bin/weekly-review-history bin/check-field-note bin/rea-sandbox bin/with-secret; do
   [ -e "$b" ] || continue
   ln -sfn "$repo/$b" "$HOME/.local/bin/$(basename "$b")"
 done

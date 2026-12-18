@@ -1,0 +1,14 @@
+---
+description: Shared personal guidelines and verification rules
+alwaysApply: true
+---
+
+Read the shared guidelines at `~/Dev/alex-skills/guidelines/AGENTS.md` and the
+current project's instructions before editing. If the checkout is elsewhere,
+resolve the plugin's real path and use `guidelines/AGENTS.md` in its parent repo.
+
+Trace the caller and check existing tests before changing behavior. Preserve
+the existing contract for missing inputs. Report only checks you actually ran.
+
+Batch independent reads on slow models. Finish reasoning before acquiring a
+lock. Keep time-sensitive GUI checks and their action in one operation.

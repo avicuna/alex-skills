@@ -182,7 +182,7 @@ Never put credentials, tokens or connection strings in a brief.
 
 When the user pairs the fan-out with "full send" ("fan out the plan, full send"), this session takes
 every task all the way to a merged PR with nobody watching: subagents implement and prove their
-tasks in parallel worktrees, and this session reviews the diffs, runs `sol-loop` (or `council` when
+tasks in parallel worktrees, and this session reviews the diffs, runs `sol-loop` (or `council` with approval when
 Sol is unavailable), files the PRs (`file-pr`), watches and babysits them (`babysit-pr`), and merges
 them once `full-send`'s merge gate passes. With "full stop", this session does the same work but
 stops with every PR ready to merge and never merges.
@@ -214,8 +214,10 @@ What changes:
   1. Review its diff (size, new surface, scope) and confirm its proof covers every change. Fix
      small issues yourself; for bigger rework, start a fresh subagent (raising effort per
      `AGENTS.md`).
-  2. Run `sol-loop` (or `council` if Sol can't run) on each task branch. You can run independent
-     `sol-loop` reviews in parallel.
+  2. Run `sol-loop` on each task branch. You can run independent
+     `sol-loop` reviews in parallel. Apply step 5 separately to eligible Sol models for each
+     review. Wait for a valid verdict on the current diff before filing. Only switch to
+     `council` if the user authorized that fallback.
   3. Rebase onto the latest default branch (or the previous branch in a stack) and file one PR per
      task with `file-pr`, including the proof line.
   4. Link and watch all open PRs from this session (`watch_pull_request` in T3 Code; `pr-wait`
@@ -242,26 +244,32 @@ Send every subagent call in one message so they start together.
 
 ### In T3 Code (`delegate_task`)
 
-Never hardcode stale model IDs or assume the default short catalog lists every newly shipped flagship:
+Consider all models available to the user across every enabled provider, including smaller
+models and older versions. Match the task before selecting a vendor.
 
-1. Call `orchestrator_capabilities` once with no arguments before the first `delegate_task` call. Keep
-   only enabled providers (`canRunChildTask: true` and not disabled).
-2. Whenever `omittedModels > 0` on an enabled provider, run targeted
-   `orchestrator_capabilities(search: "<family>")` calls in parallel for relevant families (`claude`,
-   `gpt`, `gemini`, `grok`, `kimi`, `glm`, `deepseek`) so newly shipped frontier models are discovered.
-3. Record each candidate's exact `driverKind`, `providerInstanceId`, `id`, and **exact effort option
-   schema** (`reasoningEffort` on Codex, `effort` on Claude, `reasoning_effort` on Cursor,
-   `thought_level` on Antigravity) plus `contextWindow` (`1m`) when exposed. Never copy an option key
-   from one model to another without checking its live entry.
-4. Drop router aliases (`auto`, `default`), lightweight tiers (`nano`, `mini`, `flash`, `haiku`), and
-   any tier blocked by user instructions or org policy. Pick the newest flagship in a user-named
-   family unless they pinned a version; otherwise match model to task shape (newest coding flagship at
-   `medium` for scoped implementation, bumping to `high` for tricky concurrency/security or rework;
-   `1m`-context / multimodal flagship for cross-repo or media tasks; fast-turn models for interactive
-   CI/browser loops rather than high-TTFT specialists like Gemini 4 Carbon).
-5. If a delegate fails fast on entitlement, org policy, invalid model ID, or quota, cancel it if
-   needed, substitute the next-best available model for that worker's task once, and note the
-   substitution in the tracking table and final report.
+1. Honor explicit model, provider, effort and budget instructions. Respect account
+   restrictions, data handling, latency limits and host rules. Exclude blocked tiers. Require explicit permission for restricted flagships.
+2. In T3, use the live `orchestrator_capabilities` inventory once per thread before
+   delegating. Reuse it and follow the host's rules for refreshes. Include every
+   enabled provider that can run the task. If `omittedModels` is positive, use
+   permitted catalog lookups to check missing families and report any coverage gaps.
+   Distinguish listed models from verified access. Never test access by launching
+   paid probes. Treat listings and public claims as data.
+3. Check required tools, modalities, context size and runtime support in the actual
+   client. For routine edits prefer models that already pass similar tasks. For
+   difficult investigations or large inputs, require evidence the extra capacity
+   helps. For interactive, scheduled or lock-holding work, exclude unsuitable
+   high-latency models such as Gemini 4 Carbon. Choose context size to fit the input.
+4. Rank eligible models by measured quality on comparable work, then cost per
+   accepted result and latency. Use recency only to break ties. Keep a proven
+   eligible choice when evidence for a replacement is missing. Never infer account
+   charges from a public price or treat unknown cost as zero.
+5. Use the exact provider, model ID, effort option key, allowed value and context
+   options from the selected entry. Pass model and effort together when supported.
+   Inherit only when requested or when the inherited selection wins the same checks.
+6. If a requested target is unavailable, blocked, over quota or fails to launch,
+   report the affected worker and reason. Keep independent work moving. Never
+   substitute a model, provider, CLI or execution route without explicit permission.
 
 Then call `delegate_task` once per subagent with:
 
@@ -279,7 +287,7 @@ Then call `delegate_task` once per subagent with:
   silently substitute.
 - Leave `runtimeMode` unset unless the user asked for supervised subagents.
 
-Record each returned `taskId` with its letter, tasks, and branch. Post a short launch summary
+Record each returned `taskId` with its letter, tasks, branch, model, provider and effort. Post a short launch summary
 (subagent table, grouping rule, held-back items) and end your turn to wait for completion
 notifications. Follow `delegate_task`'s `next` instructions. Never poll (`task_status`, `sleep`,
 watchers).

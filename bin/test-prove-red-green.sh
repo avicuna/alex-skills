@@ -73,4 +73,55 @@ git add src/calc.py tests/test_calc.py
 git commit -q -m "fix discount"
 "$PRG" --base main -- python3 -m unittest tests/test_calc.py >/dev/null
 
-echo "prove-red-green: 3/3 scenarios passed"
+# Case 4: --sabotage passes when every planted fault is caught and restores exact bytes
+cat > sabotage.json <<'EOF'
+[
+  {
+    "name": "drop-ten-percent-discount",
+    "file": "src/calc.py",
+    "find": "return (cents * 90) // 100",
+    "replace": "return cents",
+    "cmd": ["python3", "-m", "unittest", "tests/test_calc.py"]
+  }
+]
+EOF
+before_sha=$(shasum src/calc.py)
+"$PRG" --sabotage sabotage.json >/dev/null
+[ "$(shasum src/calc.py)" = "$before_sha" ] || { echo "FAIL: working tree mutated after sabotage pass" >&2; exit 1; }
+
+# Case 5: --sabotage fails when a planted fault survives the test suite
+cat > sabotage_survive.json <<'EOF'
+[
+  {
+    "name": "noop-comment-survives",
+    "file": "src/calc.py",
+    "find": "return (cents * 90) // 100",
+    "replace": "return (cents * 90) // 100  # still passes",
+    "cmd": ["python3", "-m", "unittest", "tests/test_calc.py"]
+  }
+]
+EOF
+if "$PRG" --sabotage sabotage_survive.json >/dev/null 2>&1; then
+  echo "FAIL: surviving sabotage fault should fail" >&2
+  exit 1
+fi
+[ "$(shasum src/calc.py)" = "$before_sha" ] || { echo "FAIL: working tree mutated after sabotage fail" >&2; exit 1; }
+
+# Case 6: --sabotage rejects a missing find pattern cleanly
+cat > sabotage_missing.json <<'EOF'
+[
+  {
+    "name": "stale-snippet",
+    "file": "src/calc.py",
+    "find": "not_in_file_at_all",
+    "replace": "x",
+    "cmd": ["python3", "-m", "unittest", "tests/test_calc.py"]
+  }
+]
+EOF
+if "$PRG" --sabotage sabotage_missing.json >/dev/null 2>&1; then
+  echo "FAIL: missing find snippet should fail" >&2
+  exit 1
+fi
+
+echo "prove-red-green: 6/6 scenarios passed"

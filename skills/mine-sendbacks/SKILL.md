@@ -5,6 +5,10 @@ description: "Mine local Claude Code, Codex, and T3 Code transcripts for human f
 
 # Mine Send-Backs (Transcript Friction Audit)
 
+This interactive workflow includes excerpts. For a scheduled weekly AI workflow review,
+use only the configured aggregate command with `--weekly`. If it is unavailable,
+report the coverage gap. Never substitute the interactive command below.
+
 Find what keeps needing human rework across recent Claude Code, Codex, and T3 Code sessions, then turn only the real recurring patterns into minimal rules, deterministic guards, or skills.
 
 Focus on **rework and corrections** ("what did I have to send back?"), not raw frequency ("what did I use AI for?"). If the agent already gets a task right on the first try, it does not need a new skill.

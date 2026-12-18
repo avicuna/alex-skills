@@ -1,0 +1,8 @@
+{
+  "name": "alex-global",
+  "displayName": "Alex Global Rules & Commands",
+  "version": "1.0.0",
+  "description": "Use the shared personal guidelines and /as-alex command in Cursor.",
+  "rules": "rules",
+  "commands": "commands"
+}
