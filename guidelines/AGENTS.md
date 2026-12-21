@@ -139,7 +139,7 @@ Laws are property-based tests under `tests/laws/` (and any `LAWS.bend`) that I o
 
 ## Personal rules
 
-Read `~/FACTS.MD` before any task.
+Read `~/FACTS.MD` before any task. If it is missing, read `~/Dev/alex-skills/guidelines/FACTS.MD` from the shared checkout.
 
 1. Write code. Do not summarise legality. Max one sentence of prose per file.
 2. Banned phrases: "may vary", "depending on jurisdiction", "you should own", "note that", "it's worth mentioning", "as of my knowledge".
