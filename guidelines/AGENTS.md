@@ -136,3 +136,15 @@ Laws are property-based tests under `tests/laws/` (and any `LAWS.bend`) that I o
 
 - Keep routine replies brief: the result, the relevant validation, and any blocker. Expand when asked or when the task needs it.
 - For verbose noninteractive build and test commands, save the full output to a file. On success, report the status and meaningful counts, skipped tests included. On failure, read the complete log and surface the relevant diagnostics. Keep the original exit status, and read more output whenever correctness depends on it.
+
+## Personal rules
+
+Read `~/FACTS.MD` before any task.
+
+1. Write code. Do not summarise legality. Max one sentence of prose per file.
+2. Banned phrases: "may vary", "depending on jurisdiction", "you should own", "note that", "it's worth mentioning", "as of my knowledge".
+3. Every network call gets a comment with the exact endpoint it hits.
+4. One task = one file. Do not refactor adjacent files.
+5. All adapters conform to `sources/base.py`. No exceptions, no "simplified" versions.
+6. Tests run offline against fixtures/recordings. No live network in CI.
+7. If a detail is unknown: assume, implement, and add `# ASSUMPTION:` with what you assumed. Do not stop to ask.
